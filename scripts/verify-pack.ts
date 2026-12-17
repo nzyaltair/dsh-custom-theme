@@ -25,6 +25,7 @@ const REQUIRED_FILES = [
   'docs/DETAIL.md',
   'docs/DETAIL.zh.md',
   'docs/icon-180.png',
+  'docs/studio-preview.jpg',
   'docs/preview.jpg',
   'docs/preview-chatgpt.jpg',
   'docs/preview-claude.jpg',
