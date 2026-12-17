@@ -1,0 +1,130 @@
+{
+  "name": "dsh-custom-theme",
+  "version": "1.0.0",
+  "description": "Custom theme studio plugin for DeepSeek Harness WebUI: multi-profile theme library, scheduled rotation, tiling & composition modes, directional scrims, glassmorphism, and per-profile overrides.",
+  "author": "nzyaltair",
+  "keywords": [
+    "deepseek",
+    "deepseek-harness",
+    "deepseek-ai",
+    "dsh",
+    "dsh-plugin",
+    "theme",
+    "custom-theme",
+    "wallpaper",
+    "rotation",
+    "glassmorphism",
+    "webui"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "packageManager": "pnpm@10.34.5",
+  "main": "lib/index.js",
+  "types": "lib/index.d.ts",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./invariant": {
+      "types": "./lib/invariant.d.ts",
+      "default": "./lib/invariant.js"
+    },
+    "./client": {
+      "types": "./lib/client.d.ts",
+      "default": "./lib/client.js"
+    },
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib",
+    "cordis.patch.yml",
+    "locale",
+    "icon.svg",
+    "docs"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "inject": [
+        "@deepseek-ai/dsh-client-store",
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-theme",
+        "@deepseek-ai/dsh-client-ui-slots"
+      ],
+      "platform": "web"
+    }
+  },
+  "scripts": {
+    "bundle": "tsdown --config tsdown.standalone.config.ts",
+    "watch": "tsdown --config tsdown.standalone.config.ts --watch",
+    "prepare": "tsdown --config tsdown.standalone.config.ts",
+    "lint": "biome lint --error-on-warnings",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "verify:pack": "unrun scripts/verify-pack.ts"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-client-locale": "*",
+    "@deepseek-ai/dsh-client-runtime": "*",
+    "@deepseek-ai/dsh-client-store": "*",
+    "@deepseek-ai/dsh-client-ui-slots": "*",
+    "@deepseek-ai/dsh-client-ui-theme": "*",
+    "@deepseek-ai/dsh-invariants": "*",
+    "react": "^18.2.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/cordis": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-locale": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-runtime": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-store": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-slots": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-client-ui-theme": {
+      "optional": true
+    },
+    "@deepseek-ai/dsh-invariants": {
+      "optional": true
+    }
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@testing-library/dom": "^10.4.1",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "~18.3.1",
+    "fake-indexeddb": "^6.2.5",
+    "jsdom": "^31.0.0",
+    "lightningcss": "^1.32.0",
+    "react": "^18.2.0",
+    "react-dom": "^18.3.1",
+    "tsdown": "^0.23.10",
+    "typescript": "^5.5.0",
+    "unrun": "^0.3.1",
+    "vitest": "^4.1.12"
+  },
+  "pnpm": {
+    "overrides": {
+      "source-map-js": ">=1.2.2",
+      "vite": "^8.2.4",
+      "@vitest/mocker": "^4.1.12"
+    }
+  }
+}

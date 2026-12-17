@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Custom theme studio",
+    "description": "Dedicated sidebar theme studio with multi-profile libraries, scheduled rotation, tiling and composition modes, directional scrims, glassmorphism, and per-profile overrides.",
+    "detail": "docs/DETAIL.md"
+  }
+}

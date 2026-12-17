@@ -1,0 +1,6 @@
+# dsh-custom-theme bundle patch: inserts the custom-theme row into the DSH
+# plugin roster. Install with `dsh plugin --profile <name> add <path-or-url>`
+# and uninstall with `dsh plugin remove custom-theme`.
+- insert:
+    - id: custom-theme
+      name: 'dsh-custom-theme'
