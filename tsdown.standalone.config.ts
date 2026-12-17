@@ -34,7 +34,7 @@ const INLINE_SAFE = /^@deepseek-ai\/dsh-(host-apiproxy|session|llm|tools|brand)(
 /** Externals resolved from the host module loader table. */
 const CLIENT_EXTERNALS: readonly string[] = [...PLATFORM_MODULES, RUNTIME_STORE_EXEMPTION]
 
-export const PACKAGE_ID = 'dsh-custom-theme'
+export const PACKAGE_ID = '@nzyaltair/dsh-custom-theme'
 
 const CSS_VIRTUAL_PREFIX = '\0dsh-css:'
 const CSS_VIRTUAL_SUFFIX = '.mjs'

@@ -39,7 +39,7 @@ DeepSeek Harness WebUI 的自定义主题工作室插件：在左侧栏提供独
 pnpm install
 pnpm typecheck
 pnpm lint
-pnpm prepare
+pnpm build
 pnpm verify:pack
 pnpm test
 ```
@@ -47,7 +47,11 @@ pnpm test
 ## 安装到 DeepSeek Harness
 
 ```bash
-dsh plugin --profile <profile-name> add .
+# 从 npm 安装（推荐）
+dsh plugin --profile web add @nzyaltair/dsh-custom-theme
+
+# 桌面版（Desktop profile）
+dsh plugin --profile desktop add @nzyaltair/dsh-custom-theme
 ```
 
 卸载插件后所有 DOM 样式、CSS 变量与 Token 覆写会自动撤回，界面完整恢复默认。

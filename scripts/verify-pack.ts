@@ -24,6 +24,7 @@ const REQUIRED_FILES = [
   'icon.svg',
   'docs/DETAIL.md',
   'docs/DETAIL.zh.md',
+  'docs/icon-180.png',
   'docs/preview.jpg',
   'docs/preview-chatgpt.jpg',
   'docs/preview-claude.jpg',
@@ -157,7 +158,7 @@ new vm.Script(clientCode, { filename: 'lib/client.js' }).runInContext(context)
 
 assert.equal(capturedLoads.length, 1, `Expected 1 __ModuleLoader__.load() call, got ${capturedLoads.length}`)
 const [loaderEntry] = capturedLoads
-assert.equal(loaderEntry.id, 'dsh-custom-theme', 'Unexpected ModuleLoader plugin id')
+assert.equal(loaderEntry.id, '@nzyaltair/dsh-custom-theme', 'Unexpected ModuleLoader plugin id')
 assert.equal(typeof loaderEntry.factory, 'function', 'ModuleLoader entry must provide a factory function')
 
 const requestedExternals = new Set<string>()

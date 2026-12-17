@@ -3,4 +3,4 @@
 # and uninstall with `dsh plugin remove custom-theme`.
 - insert:
     - id: custom-theme
-      name: 'dsh-custom-theme'
+      name: '@nzyaltair/dsh-custom-theme'

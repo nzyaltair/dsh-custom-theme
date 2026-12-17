@@ -1,8 +1,20 @@
 {
-  "name": "dsh-custom-theme",
+  "name": "@nzyaltair/dsh-custom-theme",
   "version": "1.0.0",
   "description": "Custom theme studio plugin for DeepSeek Harness WebUI: multi-profile theme library, scheduled rotation, tiling & composition modes, directional scrims, glassmorphism, and per-profile overrides.",
   "author": "nzyaltair",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nzyaltair/dsh-custom-theme.git"
+  },
+  "homepage": "https://github.com/nzyaltair/dsh-custom-theme#readme",
+  "bugs": {
+    "url": "https://github.com/nzyaltair/dsh-custom-theme/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "keywords": [
     "deepseek",
     "deepseek-harness",
@@ -64,9 +76,10 @@
     }
   },
   "scripts": {
+    "build": "tsdown --config tsdown.standalone.config.ts",
     "bundle": "tsdown --config tsdown.standalone.config.ts",
     "watch": "tsdown --config tsdown.standalone.config.ts --watch",
-    "prepare": "tsdown --config tsdown.standalone.config.ts",
+    "prepack": "tsdown --config tsdown.standalone.config.ts",
     "lint": "biome lint --error-on-warnings",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",

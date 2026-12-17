@@ -28,4 +28,4 @@ DeepSeek Harness WebUI 的自定义主题工作室插件：
 - 侧边栏与输入框毛玻璃必须挂载在 `::before` 伪元素上，避免形成 fixed 包含块或 Backdrop Root 裁剪斜杠菜单。
 - 浅色弹窗选择器使用零特异性 `:where(#root, body)`，避免 ID 权重压过深色模式规则。
 - 媒体资产与缓存 Blob 全部存 IndexedDB，严禁塞入 `localStorage`；删除/替换方案时同步清理旧 Blob。
-- `lib/` 为构建产物，不手改；改动后运行 `pnpm typecheck && pnpm lint && pnpm prepare && pnpm verify:pack && pnpm test`。
+- `lib/` 为构建产物，不手改；改动后运行 `pnpm typecheck && pnpm lint && pnpm build && pnpm verify:pack && pnpm test`。

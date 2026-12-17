@@ -4,7 +4,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { InvariantInstaller } from '@deepseek-ai/dsh-invariants'
 
-const PACKAGE_NAME = 'dsh-custom-theme'
+const PACKAGE_NAME = '@nzyaltair/dsh-custom-theme'
 
 export const name = 'dsh-custom-theme-invariant'
 export const inject = ['invariants']
