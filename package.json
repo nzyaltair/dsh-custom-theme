@@ -1,6 +1,6 @@
 {
   "name": "@nzyaltair/dsh-custom-theme",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Custom theme studio plugin for DeepSeek Harness WebUI: multi-profile theme library, scheduled rotation, tiling & composition modes, directional scrims, glassmorphism, and per-profile overrides.",
   "author": "nzyaltair",
   "repository": {
