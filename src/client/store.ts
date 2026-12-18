@@ -42,6 +42,8 @@ export interface ThemeStudioState {
   mediaError: boolean
   statusMessage: string | null
   importProgress: ThemeImportProgress | null
+  /** Whether the floating Live Theme Tuner overlay (`shell.overlay`) is open. */
+  liveTunerOpen: boolean
 }
 
 /** A pristine workspace preloaded with all built-in starter wallpaper profiles. */
@@ -71,6 +73,7 @@ export interface ThemeStudioStoreActions {
   setMediaError(failed: boolean): void
   setStatusMessage(message: string | null): void
   setImportProgress(progress: ThemeImportProgress | null): void
+  setLiveTunerOpen(open: boolean): void
 }
 
 /** The full action surface injected into `ThemeStudioPage` props by `./index.ts`. */
@@ -109,6 +112,10 @@ export interface ThemeStudioActions {
   applyStockDefault(): void
   clearStatus(): void
   clearMediaError(): void
+  /** Open the floating Live Tuner; optionally exit Theme Studio back to chat. */
+  openLiveTuner(returnToChat?: boolean): void
+  closeLiveTuner(): void
+  toggleLiveTuner(): void
 }
 
 /**
@@ -123,6 +130,7 @@ export function createThemeStudioStore() {
       mediaError: false,
       statusMessage: null,
       importProgress: null,
+      liveTunerOpen: false,
     }),
     actions: {
       hydrate: (draft: ThemeStudioState, next: Partial<ThemeStudioState>) => {
@@ -142,6 +150,9 @@ export function createThemeStudioStore() {
       },
       setImportProgress: (draft: ThemeStudioState, progress: ThemeImportProgress | null) => {
         draft.importProgress = progress
+      },
+      setLiveTunerOpen: (draft: ThemeStudioState, open: boolean) => {
+        draft.liveTunerOpen = open
       },
     },
   })

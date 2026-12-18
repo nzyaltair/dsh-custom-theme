@@ -451,11 +451,24 @@ function bakeAlpha(color: string, alpha: number): string {
 function bubbleSurfaceColor(snapshot: ResolvedThemeSnapshot, ctx: ModeContext): string {
   const alpha = clamp01(snapshot.visuals.surfaceAlpha)
   if (alpha >= 1) return ctx.panel
-  const backdrop = snapshot.hasMedia
-    ? snapshot.media.isDark
-      ? ACCENT_BASE_DARK
-      : ACCENT_BASE_LIGHT
-    : ctx.bg
+  if (!snapshot.hasMedia) {
+    return mixHex(ctx.bg, ctx.panel, alpha)
+  }
+  // Stock DSH `--dsw-specific-bubble` is opaque in both light and dark modes
+  // and is not made translucent by `surfaceAlpha`; never dilute it with raw
+  // bright wallpaper luminance or dark mode flips bubble ink to black.
+  if (ctx.palette.panel === '') return ctx.panel
+  let backdrop = snapshot.media.isDark ? ACCENT_BASE_DARK : ACCENT_BASE_LIGHT
+  const scrimAlpha = clamp01(
+    snapshot.visuals.scrimMode === 'region' ? snapshot.visuals.scrimChat : snapshot.visuals.scrim,
+  )
+  if (scrimAlpha > 0) {
+    backdrop = mixHex(backdrop, ctx.darkLike ? '#080a12' : '#ffffff', scrimAlpha)
+  }
+  const chatBackdropAlpha = clamp01(snapshot.visuals.chatBackdropAlpha)
+  if (chatBackdropAlpha > 0) {
+    backdrop = mixHex(backdrop, ctx.darkLike || snapshot.media.isDark ? '#151517' : '#ffffff', chatBackdropAlpha)
+  }
   return mixHex(backdrop, ctx.panel, alpha)
 }
 

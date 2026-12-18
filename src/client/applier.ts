@@ -22,13 +22,16 @@ import {
   DEFAULT_SCRIM_RANGE,
   SCRIM_RANGE_MAX,
   SCRIM_RANGE_MIN,
+  SCRIM_REGIONS,
+  SCRIM_REGION_FIELDS,
   type AnchorPosition,
   type ResolvedThemeSnapshot,
   type ScrimDirection,
+  type ScrimRegion,
   type TilingMode,
   type VisualSettings,
 } from '../theme-schema.ts'
-import { mixHex, withAlpha } from './color.ts'
+import { isDarkColor, isHexColor, mixHex, withAlpha } from './color.ts'
 import { getBlob } from './media-db.ts'
 import {
   accentOnInk,
@@ -70,11 +73,13 @@ export function anchorToCssPosition(anchor: AnchorPosition): string {
 }
 
 /**
- * Build the directional readability scrim gradient. Light mode uses a white
- * veil (`255, 255, 255`) and dark mode a near-black veil (`8, 10, 18`).
- * `range` (`SCRIM_RANGE_MIN`–`SCRIM_RANGE_MAX`) expands directional & vignette
- * coverage so peak readability can span across the main canvas before fading.
- * A zero (or negative) alpha always yields `none`.
+ * Build the directional readability scrim gradient used by
+ * `scrimMode: 'gradient'`. Light mode uses a white veil (`255, 255, 255`) and
+ * dark mode a near-black veil (`8, 10, 18`). `range` (`0`–`1`) is the fraction
+ * of the viewport reached from the anchored edge: `0` yields `none`, `1` covers
+ * the entire viewport evenly, and values in between hold full `alpha` for
+ * `range²` before fading to clear at `range`. `uniform` always covers the full
+ * viewport and ignores `range`. A zero or negative alpha always yields `none`.
  */
 export function buildScrimGradient(
   direction: ScrimDirection,
@@ -89,37 +94,274 @@ export function buildScrimGradient(
     : DEFAULT_SCRIM_RANGE
   const rgb = isDarkTint ? '8, 10, 18' : '255, 255, 255'
   const solid = `rgba(${rgb}, ${clamped})`
+  const full = `linear-gradient(${solid} 0%, ${solid} 100%)`
+  if (direction === 'uniform') return full
+  if (clampedRange <= SCRIM_RANGE_MIN) return 'none'
+  if (clampedRange >= SCRIM_RANGE_MAX) return full
   const clear = `rgba(${rgb}, 0)`
-  const solidHold = Math.round(Math.max(0, (clampedRange - 0.4) * 125))
-  const fadeEnd = Math.round(Math.min(100, 20 + clampedRange * 100))
-  const fadeStart = 100 - fadeEnd
-  const solidStart = 100 - solidHold
+  const covered = Math.round(clampedRange * 100)
+  if (covered <= 0) return 'none'
+  const solidEnd = Math.round(clampedRange * clampedRange * 100)
   switch (direction) {
     case 'left':
-      return solidHold > 0
-        ? `linear-gradient(to right, ${solid} 0%, ${solid} ${solidHold}%, ${clear} ${fadeEnd}%)`
-        : `linear-gradient(to right, ${solid} 0%, ${clear} ${fadeEnd}%)`
+      return `linear-gradient(to right, ${solid} 0%, ${solid} ${solidEnd}%, ${clear} ${covered}%)`
     case 'right':
-      return solidHold > 0
-        ? `linear-gradient(to right, ${clear} ${fadeStart}%, ${solid} ${solidStart}%, ${solid} 100%)`
-        : `linear-gradient(to right, ${clear} ${fadeStart}%, ${solid} 100%)`
+      return `linear-gradient(to right, ${clear} ${100 - covered}%, ${solid} ${100 - solidEnd}%, ${solid} 100%)`
     case 'top':
-      return solidHold > 0
-        ? `linear-gradient(to bottom, ${solid} 0%, ${solid} ${solidHold}%, ${clear} ${fadeEnd}%)`
-        : `linear-gradient(to bottom, ${solid} 0%, ${clear} ${fadeEnd}%)`
+      return `linear-gradient(to bottom, ${solid} 0%, ${solid} ${solidEnd}%, ${clear} ${covered}%)`
     case 'bottom':
-      return solidHold > 0
-        ? `linear-gradient(to bottom, ${clear} ${fadeStart}%, ${solid} ${solidStart}%, ${solid} 100%)`
-        : `linear-gradient(to bottom, ${clear} ${fadeStart}%, ${solid} 100%)`
+      return `linear-gradient(to bottom, ${clear} ${100 - covered}%, ${solid} ${100 - solidEnd}%, ${solid} 100%)`
     case 'vignette': {
-      const innerClear = Math.round(Math.max(0, (1 - clampedRange) * 65))
-      const outerSolid = Math.round(Math.min(100, 120 - clampedRange * 55))
+      const innerClear = 100 - covered
+      const outerSolid = 100 - solidEnd
       return `radial-gradient(ellipse at center, ${clear} ${innerClear}%, ${solid} ${outerSolid}%)`
     }
-    case 'uniform':
-      return `linear-gradient(${solid} 0%, ${solid} 100%)`
     default:
-      return `linear-gradient(${solid} 0%, ${solid} 100%)`
+      return full
+  }
+}
+
+function roundTo(value: number, decimals: number): number {
+  const factor = 10 ** decimals
+  return Math.round(value * factor) / factor
+}
+
+/** Selectors that resolve each text region in the host DOM. */
+const SCRIM_REGION_SELECTORS: Record<ScrimRegion, readonly string[]> = {
+  chat: ['[data-chat-flow]:not([data-step-process-content])'],
+  panel: ['[data-global-panel]'],
+  sidebar: ['[class*="_sidebarCol"]', '[class*="sidebarCol" i]'],
+  rightbar: ['[data-sidebar-right-panel][data-sidebar-right-open]', '[class*="_rightbarCol"]'],
+  composer: ['[data-composer-card]'],
+  header: ['[class*="_centerCol"] header[data-window-drag]', 'header[data-window-drag]'],
+}
+
+interface ScrimBlockRect {
+  left: number
+  top: number
+  width: number
+  height: number
+}
+
+/** First visible host element for a region, or `null` when absent. */
+function queryRegionElement(region: ScrimRegion): Element | null {
+  for (const selector of SCRIM_REGION_SELECTORS[region]) {
+    let nodes: NodeListOf<Element>
+    try {
+      nodes = document.querySelectorAll(selector)
+    } catch {
+      continue
+    }
+    for (const node of nodes) {
+      const rect = node.getBoundingClientRect()
+      if (rect.width <= 0 || rect.height <= 0) continue
+      if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= window.innerWidth || rect.top >= window.innerHeight) continue
+      if (window.getComputedStyle(node).visibility === 'hidden') continue
+      return node
+    }
+  }
+  return null
+}
+
+/** Nearest ancestor that scrolls vertically (used for the chat column's bounds). */
+function findVerticalScrollParent(el: Element): Element | null {
+  let node = el.parentElement
+  while (node !== null && node !== document.body && node !== document.documentElement) {
+    const overflowY = window.getComputedStyle(node).overflowY
+    if (overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay') return node
+    node = node.parentElement
+  }
+  return null
+}
+
+/** Measure a region in exact integer viewport pixels so adjacent regions tile seamlessly with zero overlap. */
+function measureScrimRegion(region: ScrimRegion, el: Element): ScrimBlockRect | null {
+  const rect = el.getBoundingClientRect()
+  if (rect.width <= 0 || rect.height <= 0) return null
+  let { left, top, width, height } = rect
+  if (region === 'chat') {
+    const scroller = findVerticalScrollParent(el)
+    if (scroller !== null) {
+      const viewport = scroller.getBoundingClientRect()
+      if (viewport.width > 0 && viewport.height > 0) {
+        left = viewport.left
+        top = viewport.top
+        width = viewport.width
+        height = viewport.height
+      }
+    }
+    // Align horizontally to the enclosing center column so inner scrollbars or
+    // wrapper margins never open a vertical hairline crack against sidebar/rightbar.
+    const centerCol = el.closest('[class*="_centerCol"]')
+    if (centerCol !== null) {
+      const col = centerCol.getBoundingClientRect()
+      if (col.width > 0) {
+        left = col.left
+        width = col.width
+      }
+    }
+  }
+  const clampedLeft = Math.max(0, Math.round(left))
+  const clampedTop = Math.max(0, Math.round(top))
+  const clampedRight = Math.min(window.innerWidth, Math.round(left + width))
+  const clampedBottom = Math.min(window.innerHeight, Math.round(top + height))
+  if (clampedRight <= clampedLeft || clampedBottom <= clampedTop) return null
+  return {
+    left: clampedLeft,
+    top: clampedTop,
+    width: clampedRight - clampedLeft,
+    height: clampedBottom - clampedTop,
+  }
+}
+
+/** Maximum gap (px) closed between adjacent structural regions (borders, splitters, subpixel rounding). */
+const MAX_SCRIM_SEAM_GAP = 10
+
+/** CSS transition properties that can move or resize a scrim region. */
+const SCRIM_LAYOUT_TRANSITION_PROPS = new Set([
+  'width',
+  'height',
+  'min-width',
+  'max-width',
+  'transform',
+  'left',
+  'right',
+  'top',
+  'bottom',
+  'flex-basis',
+  'grid-template-columns',
+  'padding-top',
+  'margin-left',
+  'margin-right',
+])
+
+/** Lightweight key of every snapshot field that affects `buildTokenOverrides()`. */
+function tokenInputKey(snapshot: ResolvedThemeSnapshot): string {
+  const { visuals, hasMedia, media } = snapshot
+  const l = visuals.light
+  const d = visuals.dark
+  return [
+    hasMedia ? 1 : 0,
+    media.isDark ? 1 : 0,
+    visuals.surfaceAlpha,
+    visuals.sidebarAlpha,
+    visuals.inputAlpha,
+    visuals.codeAlpha,
+    visuals.modalAlpha,
+    visuals.popoverAlpha,
+    visuals.emphasisAlpha,
+    l.accent,
+    l.background,
+    l.panel,
+    l.input,
+    l.text,
+    l.border,
+    d.accent,
+    d.background,
+    d.panel,
+    d.input,
+    d.text,
+    d.border,
+  ].join('|')
+}
+
+/** Snap adjacent structural scrim blocks to a shared exact pixel edge so zero hairline cracks remain. */
+function snapAdjacentScrimRects(
+  rects: Record<ScrimRegion, ScrimBlockRect | null>,
+  titlebar: ScrimBlockRect | null,
+): void {
+  const snapLeftTo = (target: ScrimBlockRect | null, edgeX: number): void => {
+    if (target === null) return
+    const gap = target.left - edgeX
+    if (gap > 0 && gap <= MAX_SCRIM_SEAM_GAP) {
+      target.width += gap
+      target.left = edgeX
+    }
+  }
+  const snapRightTo = (target: ScrimBlockRect | null, edgeX: number): void => {
+    if (target === null) return
+    const gap = edgeX - (target.left + target.width)
+    if (gap > 0 && gap <= MAX_SCRIM_SEAM_GAP) {
+      target.width = edgeX - target.left
+    }
+  }
+  const snapTopTo = (target: ScrimBlockRect | null, edgeY: number): void => {
+    if (target === null) return
+    const gap = target.top - edgeY
+    if (gap > 0 && gap <= MAX_SCRIM_SEAM_GAP) {
+      target.height += gap
+      target.top = edgeY
+    }
+  }
+  const snapBottomTo = (target: ScrimBlockRect | null, edgeY: number): void => {
+    if (target === null) return
+    const gap = edgeY - (target.top + target.height)
+    if (gap > 0 && gap <= MAX_SCRIM_SEAM_GAP) {
+      target.height = edgeY - target.top
+    }
+  }
+
+  if (titlebar !== null) {
+    const titleBottom = titlebar.top + titlebar.height
+    snapTopTo(rects.sidebar, titleBottom)
+    snapTopTo(rects.header, titleBottom)
+    snapTopTo(rects.panel, titleBottom)
+    snapTopTo(rects.rightbar, titleBottom)
+  }
+  if (rects.header !== null) {
+    snapTopTo(rects.chat, rects.header.top + rects.header.height)
+  }
+  if (rects.sidebar !== null) {
+    const sidebarRight = rects.sidebar.left + rects.sidebar.width
+    snapLeftTo(rects.header, sidebarRight)
+    snapLeftTo(rects.chat, sidebarRight)
+    snapLeftTo(rects.panel, sidebarRight)
+  }
+  if (rects.rightbar !== null) {
+    const rightbarLeft = rects.rightbar.left
+    snapRightTo(rects.header, rightbarLeft)
+    snapRightTo(rects.chat, rightbarLeft)
+    snapRightTo(rects.panel, rightbarLeft)
+  }
+  // Snap outer structural edges that sit within a few pixels of the viewport boundary.
+  snapLeftTo(rects.sidebar, 0)
+  snapBottomTo(rects.sidebar, window.innerHeight)
+  snapRightTo(rects.rightbar, window.innerWidth)
+  snapBottomTo(rects.rightbar, window.innerHeight)
+  if (rects.rightbar === null) {
+    snapRightTo(rects.header, window.innerWidth)
+    snapRightTo(rects.chat, window.innerWidth)
+    snapRightTo(rects.panel, window.innerWidth)
+  }
+  snapBottomTo(rects.chat, window.innerHeight)
+  snapBottomTo(rects.panel, window.innerHeight)
+}
+
+/**
+ * Measure the Windows custom titlebar strip (`html[data-windows-titlebar]`)
+ * painted via `.frame::before` above `header[data-window-drag]` and `.sidebarCol`.
+ * Returns `null` on macOS/Web or while fullscreen hides the caption row.
+ */
+function measureWindowsTitlebar(): ScrimBlockRect | null {
+  const root = document.documentElement
+  if (!root.hasAttribute('data-windows-titlebar') || root.hasAttribute('data-fullscreen')) {
+    return null
+  }
+  let height = Number.parseFloat(window.getComputedStyle(root).getPropertyValue('--dsh-windows-titlebar-height'))
+  if (!Number.isFinite(height) || height <= 0) {
+    const frame = document.querySelector('#root [class*="_frame"]')
+    if (frame !== null) {
+      height = Number.parseFloat(window.getComputedStyle(frame).paddingTop)
+    }
+  }
+  if (!Number.isFinite(height) || height <= 0) return null
+  const width = window.innerWidth
+  if (width <= 0) return null
+  return {
+    left: 0,
+    top: 0,
+    width: Math.round(width),
+    height: Math.min(window.innerHeight, Math.round(height)),
   }
 }
 
@@ -145,7 +387,8 @@ const GLASS_FILTER = 'var(--dsw-theme-narrow-glass-filter, var(--dsw-theme-glass
  * Three-layer composition inside `#dsw-theme-bg`:
  * 1. `.dct-bg-fallback`: base color + `fallbackGradient` (also the decode-error fallback).
  * 2. `.dct-bg-blur-backdrop` (only `contain-blur`), `.dct-bg-image`, `<video class="dct-bg-video">`.
- * 3. `.dct-bg-scrim`: directional readability veil.
+ * 3. `.dct-bg-scrim`: full-viewport / directional readability veil (`gradient` mode).
+ *    `.dct-bg-scrim-block`: layout-aligned per-region veils (`region` mode).
  *
  * All host-layout rules below are gated on `data-dsw-*` attributes or scoped to
  * specific host containers so stock DSH is untouched while the plugin is idle.
@@ -159,6 +402,7 @@ const SHEET = `
   pointer-events: none;
   overflow: hidden;
   background: transparent;
+  contain: strict;
 }
 #${BG_LAYER_ID} > * {
   position: absolute;
@@ -198,8 +442,8 @@ ${DARK} #${BG_LAYER_ID} .dct-bg-fallback {
   background-repeat: var(--dsw-theme-bg-repeat, no-repeat);
   background-position: var(--dsw-theme-bg-position, 50% 50%);
   opacity: var(--dsw-theme-bg-opacity, 1);
-  filter: blur(var(--dsw-theme-bg-blur, 0px));
-  transform: translate(
+  filter: var(--dsw-theme-bg-filter, none);
+  transform: translateZ(0) translate(
     calc(var(--dsw-theme-narrow-offset-x, var(--dsw-theme-offset-x, 0%))),
     calc(var(--dsw-theme-narrow-offset-y, var(--dsw-theme-offset-y, 0%)))
   ) scale(var(--dsw-theme-scale, 1));
@@ -213,8 +457,8 @@ ${DARK} #${BG_LAYER_ID} .dct-bg-fallback {
   object-fit: var(--dsw-theme-video-fit, cover);
   object-position: var(--dsw-theme-bg-position, 50% 50%);
   opacity: var(--dsw-theme-bg-opacity, 1);
-  filter: blur(var(--dsw-theme-bg-blur, 0px));
-  transform: translate(
+  filter: var(--dsw-theme-bg-filter, none);
+  transform: translateZ(0) translate(
     calc(var(--dsw-theme-narrow-offset-x, var(--dsw-theme-offset-x, 0%))),
     calc(var(--dsw-theme-narrow-offset-y, var(--dsw-theme-offset-y, 0%)))
   ) scale(var(--dsw-theme-scale, 1));
@@ -222,6 +466,10 @@ ${DARK} #${BG_LAYER_ID} .dct-bg-fallback {
 }
 #${BG_LAYER_ID}[data-dct-video] .dct-bg-video {
   display: block;
+  will-change: transform, opacity;
+}
+body[data-dsw-sliding] #${BG_LAYER_ID} :is(.dct-bg-image, .dct-bg-video) {
+  will-change: transform, opacity;
 }
 #${BG_LAYER_ID} .dct-bg-scrim {
   inset: 0;
@@ -230,6 +478,17 @@ ${DARK} #${BG_LAYER_ID} .dct-bg-fallback {
 ${DARK} #${BG_LAYER_ID} .dct-bg-scrim {
   background: var(--dsw-theme-scrim-dark, none);
 }
+#${BG_LAYER_ID} .dct-bg-scrim-block {
+  display: none;
+  border-radius: 0;
+  background: rgba(255, 255, 255, var(--dct-scrim-block-alpha, 0));
+}
+${DARK} #${BG_LAYER_ID} .dct-bg-scrim-block {
+  background: rgba(8, 10, 18, var(--dct-scrim-block-alpha, 0));
+}
+#${BG_LAYER_ID} .dct-bg-scrim-block[data-dct-scrim-region="composer"] {
+  border-radius: 14px;
+}
 
 /* ── Windows desktop host frame punch-out ──────────────────────────────────
    In DSH desktop on Windows, [data-windows-titlebar] adds an opaque
@@ -237,14 +496,12 @@ ${DARK} #${BG_LAYER_ID} .dct-bg-scrim {
    frame (._frame) and its titlebar drag strip (:before). Because that frame
    encloses the whole viewport it hides the wallpaper on the main canvas until
    surfaceAlpha lowers the sidebar fill. When background media is active
-   (data-dsw-has-bg), punch out the frame and its drag strip to transparent so
-   the wallpaper reveals through, aligning Windows desktop with Web / macOS. */
+   (data-dsw-has-bg), punch out the outer frame to transparent so the wallpaper
+   reveals through on the main canvas, while letting :before keep the host's
+   --dsw-specific-sidebar-fill (already driven by sidebarAlpha) so the top
+   caption strip and left sidebar form one seamless, color-matched chrome. */
 html[data-dsw-has-bg][data-windows-titlebar] [class*="_frame"],
 html[data-dsw-has-bg] [data-windows-titlebar] [class*="_frame"] {
-  background: transparent !important;
-}
-html[data-dsw-has-bg][data-windows-titlebar] [class*="_frame"]:before,
-html[data-dsw-has-bg] [data-windows-titlebar] [class*="_frame"]:before {
   background: transparent !important;
 }
 
@@ -302,12 +559,18 @@ ${DARK} #root :is([class*="_bubble"], [class*="bubble" i]):not([data-side]):not(
   outline: 2px solid var(--dsw-alias-state-business-primary);
   outline-offset: 2px;
 }
-/* Freeze transitions during active slider / color-picker drags so rapid token
-   updates render at 60fps without jitter. data-dsw-sliding is set by the
-   studio's drag handlers; the :active rules cover the native color picker. */
-body:has(input[type="range"]:active) *,
-body:has(input[type="color"]:active) *,
-body[data-dsw-sliding] * {
+/* Freeze transitions only on themed layers during active slider drags so rapid
+   updates stay at 60fps without triggering whole-document style invalidation. */
+body[data-dsw-sliding] :is(
+  #${BG_LAYER_ID},
+  #${BG_LAYER_ID} > *,
+  #root [class*="_sidebarCol"],
+  #root [class*="_sidebarCol"]::before,
+  #root [data-composer-card],
+  #root [data-composer-card]::before,
+  #root [data-chat-flow],
+  #root [data-chat-flow]::before
+) {
   transition-duration: 0s !important;
 }
 
@@ -533,6 +796,14 @@ ${DARK} :is(
   --dsw-specific-sidebar-nav-item-active: var(--dsw-theme-modal-nav-active-light);
   --dsw-specific-sidebar-nav-item-hover: var(--dsw-theme-modal-nav-hover-light);
   background: var(--dsw-theme-modal-l2-light) !important;
+}
+html[data-dsw-glass-blur] :where(#root, body) :is(
+  [role="dialog"],
+  [aria-modal="true"],
+  [data-shortcut-modal="settings"],
+  [class$="_dialog"],
+  [class*="_dialog "]
+):not([class*="overlay" i]):not([class*="mask" i]) {
   backdrop-filter: ${GLASS_FILTER};
   -webkit-backdrop-filter: ${GLASS_FILTER};
 }
@@ -569,7 +840,7 @@ ${DARK} :is(
   --dsw-alias-button-elevated-fill: var(--dsw-specific-sidebar-nav-item-active);
   --dsw-alias-button-floating-hover: var(--dsw-specific-sidebar-nav-item-hover);
 }
-:is(#root, body) :is([class*="_sidebarCol"], [class*="sidebarCol" i])::before {
+html[data-dsw-glass-blur] :is(#root, body) :is([class*="_sidebarCol"], [class*="sidebarCol" i])::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -612,7 +883,7 @@ body[data-dsw-translucent-sidebar] #root :is([class*="_sidebarCol"], [class*="si
 :where(#root, body) :is([data-composer-card], [class*="_card"]:has([class*="_input"])) {
   position: relative;
 }
-:where(#root, body) :is([data-composer-card], [class*="_card"]:has([class*="_input"]))::before {
+html[data-dsw-glass-blur] :where(#root, body) :is([data-composer-card], [class*="_card"]:has([class*="_input"]))::before {
   content: "";
   position: absolute;
   inset: 0;
@@ -648,13 +919,68 @@ html:not([data-ds-dark-theme]):not([data-theme="dark"]) body[data-dsw-translucen
   --dsw-alias-button-info-fill: var(--dsw-theme-composer-info-fill-dark);
   --dsw-alias-button-info-hover: var(--dsw-theme-composer-info-hover-dark);
 }
-:where(#root, body) :is(
+html[data-dsw-glass-blur] :where(#root, body) :is(
   [class*="_fileCard"],
   [class*="_bubble"]:not([data-side]):not([data-portal]),
   [data-code-block]
 ) {
   backdrop-filter: ${GLASS_FILTER};
   -webkit-backdrop-filter: ${GLASS_FILTER};
+}
+
+/* ── Chat text-column backdrop panel (Plan A) ──────────────────────────────
+   Painted on the outer chat column ([data-chat-flow]:not([data-step-process-content]))
+   via ::before with isolation: isolate so the column gains a translucent/frosted
+   reading backdrop without shifting layout, double-boxing nested tool-step
+   groups, or creating a fixed-position containing block. */
+html[data-dsw-has-bg][data-dsw-chat-backdrop] #root [data-chat-flow]:not([data-step-process-content]) {
+  position: relative;
+  isolation: isolate;
+}
+html[data-dsw-has-bg][data-dsw-chat-backdrop] #root [data-chat-flow]:not([data-step-process-content])::before {
+  content: "";
+  position: absolute;
+  inset: -10px -14px;
+  border-radius: 16px;
+  background: var(--dsw-theme-chat-backdrop-light, transparent);
+  border: 1px solid var(--dsw-theme-chat-backdrop-border-light, transparent);
+  pointer-events: none;
+  z-index: -1;
+}
+html[data-dsw-has-bg][data-dsw-chat-backdrop][data-dsw-glass-blur] #root [data-chat-flow]:not([data-step-process-content])::before {
+  backdrop-filter: ${GLASS_FILTER};
+  -webkit-backdrop-filter: ${GLASS_FILTER};
+}
+:is(html[data-ds-dark-theme], html[data-theme="dark"])[data-dsw-has-bg][data-dsw-chat-backdrop] #root [data-chat-flow]:not([data-step-process-content])::before,
+html[data-dsw-has-bg][data-dsw-chat-backdrop] :is(body[data-ds-dark-theme], body[data-theme="dark"]) #root [data-chat-flow]:not([data-step-process-content])::before {
+  background: var(--dsw-theme-chat-backdrop-dark, transparent);
+  border-color: var(--dsw-theme-chat-backdrop-border-dark, transparent);
+}
+html[data-dsw-has-bg][data-dsw-chat-backdrop] #root [data-chat-flow]:not([data-step-process-content]):not(:has(> :not([data-text-interaction-surface]):not([data-slot]), > [data-slot] > :not(:empty)))::before {
+  display: none;
+}
+/* Right sidebar reading backdrop (Plan A): uses isolation: isolate without
+   overriding position so both docked push and fullscreen modes stay intact. */
+html[data-dsw-has-bg][data-dsw-chat-backdrop] #root [data-sidebar-right-panel][data-sidebar-right-open] {
+  isolation: isolate;
+}
+html[data-dsw-has-bg][data-dsw-chat-backdrop] #root [data-sidebar-right-panel][data-sidebar-right-open]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: var(--dsw-theme-chat-backdrop-light, transparent);
+  border-left: 1px solid var(--dsw-theme-chat-backdrop-border-light, transparent);
+  pointer-events: none;
+  z-index: -1;
+}
+html[data-dsw-has-bg][data-dsw-chat-backdrop][data-dsw-glass-blur] #root [data-sidebar-right-panel][data-sidebar-right-open]::before {
+  backdrop-filter: ${GLASS_FILTER};
+  -webkit-backdrop-filter: ${GLASS_FILTER};
+}
+:is(html[data-ds-dark-theme], html[data-theme="dark"])[data-dsw-has-bg][data-dsw-chat-backdrop] #root [data-sidebar-right-panel][data-sidebar-right-open]::before,
+html[data-dsw-has-bg][data-dsw-chat-backdrop] :is(body[data-ds-dark-theme], body[data-theme="dark"]) #root [data-sidebar-right-panel][data-sidebar-right-open]::before {
+  background: var(--dsw-theme-chat-backdrop-dark, transparent);
+  border-left-color: var(--dsw-theme-chat-backdrop-border-dark, transparent);
 }
 
 /* ── Narrow / split-screen auto degradation ────────────────────────────────
@@ -681,6 +1007,73 @@ html:not([data-ds-dark-theme]):not([data-theme="dark"]) body[data-dsw-translucen
   ) {
     --dsw-menu-backdrop-filter: var(--dsw-theme-narrow-glass-filter, none) !important;
   }
+  html[data-dsw-has-bg][data-dsw-chat-backdrop] #root [data-chat-flow]:not([data-step-process-content])::before {
+    inset: 0;
+  }
+}
+
+/* ── Chat column alignment & custom max-width ──────────────────────────────
+   Aligns the conversation transcript column, docked composer card, attached
+   queue/todo docks, and hero composer stack along a shared horizontal axis so
+   users can frame conversations beside asymmetric wallpaper subjects. Embedded
+   panes (._embeddedBody) are excluded so narrow subagent/preview panes keep
+   their own frame-relative width. */
+html[data-dsw-chat-width] #root [class*="_body"]:not([class*="_embeddedBody"]) {
+  --dsh-chat-content-width: clamp(320px, calc((var(--dsh-conversation-column-width, 100%) - 64px) * var(--dsw-theme-chat-width-ratio)), 100%) !important;
+  --dsh-composer-card-max-width: min(calc(var(--dsh-chat-content-width) + 32px), 100%) !important;
+}
+html[data-dsw-chat-align="wide"] #root [class*="_body"]:not([class*="_embeddedBody"]) {
+  --dsh-chat-content-width: 100% !important;
+  --dsh-composer-card-max-width: 100% !important;
+}
+html[data-dsw-chat-align="wide"] #root [data-chat-flow]:not([data-step-process-content]) {
+  max-width: 100% !important;
+  margin-left: 0 !important;
+  margin-right: 0 !important;
+}
+html[data-dsw-chat-align="wide"] #root [class*="_composerHero"] {
+  width: 100% !important;
+  align-self: stretch !important;
+}
+html[data-dsw-chat-align="left"] #root [data-chat-flow]:not([data-step-process-content]) {
+  margin-left: 0 !important;
+  margin-right: auto !important;
+}
+html[data-dsw-chat-align="left"] #root div:has(> [data-composer-card]) {
+  align-items: flex-start !important;
+}
+html[data-dsw-chat-align="left"] #root [data-queue-dock] {
+  margin-left: calc(var(--dsh-composer-side-clearance, 16px) + var(--dsh-composer-dock-inset, 8px)) !important;
+  margin-right: auto !important;
+}
+html[data-dsw-chat-align="left"] #root [data-testid="todo-panel"] {
+  margin-left: calc(var(--dsh-composer-side-clearance, 16px) + 2 * var(--dsh-composer-dock-inset, 8px)) !important;
+  margin-right: auto !important;
+}
+html[data-dsw-chat-align="left"] #root [class*="_composerHero"] {
+  align-self: flex-start !important;
+}
+html[data-dsw-chat-align="right"] #root [data-chat-flow]:not([data-step-process-content]) {
+  margin-left: auto !important;
+  margin-right: 0 !important;
+}
+html[data-dsw-chat-align="right"] #root div:has(> [data-composer-card]) {
+  align-items: flex-end !important;
+}
+html[data-dsw-chat-align="right"] #root [data-queue-dock] {
+  margin-left: auto !important;
+  margin-right: calc(var(--dsh-composer-side-clearance, 16px) + var(--dsh-composer-dock-inset, 8px)) !important;
+}
+html[data-dsw-chat-align="right"] #root [data-testid="todo-panel"] {
+  margin-left: auto !important;
+  margin-right: calc(var(--dsh-composer-side-clearance, 16px) + 2 * var(--dsh-composer-dock-inset, 8px)) !important;
+}
+html[data-dsw-chat-align="right"] #root [class*="_composerHero"] {
+  align-self: flex-end !important;
+}
+/* Host width-resize handles assume a centered column; hide them in non-centered modes. */
+html[data-dsw-chat-align] #root [class*="_widthHandle"] {
+  display: none !important;
 }
 `
 
@@ -696,6 +1089,10 @@ const OWNED_ATTRIBUTES = [
   'data-dsw-bubble-ink-dark',
   'data-dsw-accent-ink-light',
   'data-dsw-accent-ink-dark',
+  'data-dsw-chat-backdrop',
+  'data-dsw-chat-align',
+  'data-dsw-chat-width',
+  'data-dsw-glass-blur',
 ] as const
 
 type MediaRole = 'live' | 'poster' | 'blur'
@@ -747,11 +1144,32 @@ export class ThemeApplier {
   private readonly imageEl: HTMLDivElement
   private readonly videoEl: HTMLVideoElement
   private readonly scrimEl: HTMLDivElement
+  private readonly scrimBlocks: Record<ScrimRegion, HTMLDivElement>
+  private readonly titlebarScrimBlock: HTMLDivElement
 
   private snapshot: ResolvedThemeSnapshot | undefined
   private removeOverrides: (() => void) | undefined
+  private lastTokenInputKey = ''
+  private lastTokensSignature = ''
+  private readonly rootVarCache = new Map<string, string>()
+  private readonly bodyVarCache = new Map<string, string>()
   private windowFocused = true
   private disposed = false
+
+  private scrimTracking = false
+  private scrimResizeObserver: ResizeObserver | undefined
+  private scrimMutationObserver: MutationObserver | undefined
+  private scrimRaf = 0
+  private readonly scrimObserved = new Set<Element>()
+  private readonly scrimSignatures: Record<ScrimRegion, string> = {
+    chat: '',
+    panel: '',
+    sidebar: '',
+    rightbar: '',
+    composer: '',
+    header: '',
+  }
+  private titlebarScrimSignature = ''
 
   private readonly roles: Record<MediaRole, ResolvedRole | undefined> = {
     live: undefined,
@@ -795,6 +1213,16 @@ export class ThemeApplier {
     this.renderMedia()
   }
 
+  private readonly onScrimViewportChange = (): void => {
+    this.scheduleScrimRefresh()
+  }
+
+  private readonly onScrimTransitionEnd = (event: TransitionEvent): void => {
+    if (SCRIM_LAYOUT_TRANSITION_PROPS.has(event.propertyName)) {
+      this.scheduleScrimRefresh()
+    }
+  }
+
   /**
    * @param ctx - client context providing the theme service.
    */
@@ -830,7 +1258,24 @@ export class ThemeApplier {
     this.scrimEl = document.createElement('div')
     this.scrimEl.className = 'dct-bg-scrim'
 
-    this.layer.append(this.fallbackEl, this.blurEl, this.imageEl, this.videoEl, this.scrimEl)
+    this.scrimBlocks = {
+      chat: this.createScrimBlock('chat'),
+      panel: this.createScrimBlock('panel'),
+      sidebar: this.createScrimBlock('sidebar'),
+      rightbar: this.createScrimBlock('rightbar'),
+      composer: this.createScrimBlock('composer'),
+      header: this.createScrimBlock('header'),
+    }
+    this.titlebarScrimBlock = this.createScrimBlock('titlebar')
+    this.layer.append(
+      this.fallbackEl,
+      this.blurEl,
+      this.imageEl,
+      this.videoEl,
+      this.scrimEl,
+      ...SCRIM_REGIONS.map((region) => this.scrimBlocks[region]),
+      this.titlebarScrimBlock,
+    )
     document.body.prepend(this.layer)
 
     this.windowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true
@@ -851,14 +1296,22 @@ export class ThemeApplier {
   apply(snapshot: ResolvedThemeSnapshot | undefined): void {
     this.snapshot = snapshot
 
-    // Replace the token override layer (add the new one before dropping the
-    // old one so there is never an un-styled frame).
-    const oldRemove = this.removeOverrides
-    const tokens = snapshot === undefined ? undefined : buildTokenOverrides(snapshot)
-    this.removeOverrides = tokens !== undefined && Object.keys(tokens).length > 0
-      ? this.ctx.theme.overrideTokens(OVERRIDE_SOURCE, tokens)
-      : undefined
-    oldRemove?.()
+    // Replace the token override layer only when the computed host tokens
+    // actually changed — avoids rebuilding the host stylesheet on every tick
+    // while dragging scrim, text-shadow, backdrop, or framing sliders.
+    const nextInputKey = snapshot === undefined ? '' : tokenInputKey(snapshot)
+    if (nextInputKey !== this.lastTokenInputKey) {
+      this.lastTokenInputKey = nextInputKey
+      const tokens = snapshot === undefined ? undefined : buildTokenOverrides(snapshot)
+      const hasTokens = tokens !== undefined && Object.keys(tokens).length > 0
+      const nextSignature = hasTokens ? JSON.stringify(tokens) : ''
+      if (nextSignature !== this.lastTokensSignature) {
+        this.lastTokensSignature = nextSignature
+        const oldRemove = this.removeOverrides
+        this.removeOverrides = hasTokens ? this.ctx.theme.overrideTokens(OVERRIDE_SOURCE, tokens) : undefined
+        oldRemove?.()
+      }
+    }
 
     if (snapshot === undefined) {
       this.resetDocumentState()
@@ -884,59 +1337,64 @@ export class ThemeApplier {
     const bgLight = visuals.light.background !== '' ? visuals.light.background : (isFlip ? '#151517' : '#ffffff')
     const bgDark = visuals.dark.background !== '' ? visuals.dark.background : '#151517'
 
-    root.style.setProperty('--dsw-theme-bg-base-light', bgLight)
-    root.style.setProperty('--dsw-theme-bg-base-dark', bgDark)
-    root.style.setProperty(
-      '--dsw-theme-fallback-image',
-      media.fallbackGradient !== '' ? media.fallbackGradient : 'none',
-    )
-    root.style.setProperty('--dsw-theme-bg-opacity', String(clamp01(visuals.backgroundOpacity)))
-    root.style.setProperty('--dsw-theme-bg-blur', `${bgBlur}px`)
-    root.style.setProperty('--dsw-theme-bg-size', tiling.size)
-    root.style.setProperty('--dsw-theme-bg-repeat', tiling.repeat)
-    root.style.setProperty('--dsw-theme-bg-position', anchor)
-    root.style.setProperty('--dsw-theme-video-fit', tiling.fit)
-    root.style.setProperty('--dsw-theme-offset-x', `${visuals.offsetX}%`)
-    root.style.setProperty('--dsw-theme-offset-y', `${visuals.offsetY}%`)
-    root.style.setProperty('--dsw-theme-scale', String(visuals.scale))
+    this.setRootVar('--dsw-theme-bg-base-light', bgLight)
+    this.setRootVar('--dsw-theme-bg-base-dark', bgDark)
+    this.setRootVar('--dsw-theme-fallback-image', media.fallbackGradient !== '' ? media.fallbackGradient : 'none')
+    this.setRootVar('--dsw-theme-bg-opacity', String(clamp01(visuals.backgroundOpacity)))
+    this.setRootVar('--dsw-theme-bg-blur', `${bgBlur}px`)
+    this.setRootVar('--dsw-theme-bg-filter', bgBlur > 0 ? `blur(${bgBlur}px)` : 'none')
+    this.setRootVar('--dsw-theme-bg-size', tiling.size)
+    this.setRootVar('--dsw-theme-bg-repeat', tiling.repeat)
+    this.setRootVar('--dsw-theme-bg-position', anchor)
+    this.setRootVar('--dsw-theme-video-fit', tiling.fit)
+    this.setRootVar('--dsw-theme-offset-x', `${visuals.offsetX}%`)
+    this.setRootVar('--dsw-theme-offset-y', `${visuals.offsetY}%`)
+    this.setRootVar('--dsw-theme-scale', String(visuals.scale))
     // Blur bleeds transparent edges; only expand the media box when blur > 0.
-    root.style.setProperty('--dsw-theme-media-inset', bgBlur > 0 ? '-48px' : '0px')
-    root.style.setProperty('--dsw-theme-media-grow', bgBlur > 0 ? '96px' : '0px')
+    this.setRootVar('--dsw-theme-media-inset', bgBlur > 0 ? '-48px' : '0px')
+    this.setRootVar('--dsw-theme-media-grow', bgBlur > 0 ? '96px' : '0px')
     this.layer.setAttribute('data-dct-tiling', visuals.tilingMode)
 
-    // ── Directional readability scrim ──────────────────────────────────────
-    root.style.setProperty(
+    // ── Readability scrim: global/directional veil or layout-aligned blocks ─
+    const gradientScrim = visuals.scrimMode === 'gradient'
+    this.setRootVar(
       '--dsw-theme-scrim-light',
-      buildScrimGradient(visuals.scrimDirection, visuals.scrim, false, visuals.scrimRange),
+      gradientScrim ? buildScrimGradient(visuals.scrimDirection, visuals.scrim, false, visuals.scrimRange) : 'none',
     )
-    root.style.setProperty(
+    this.setRootVar(
       '--dsw-theme-scrim-dark',
-      buildScrimGradient(visuals.scrimDirection, visuals.scrim, true, visuals.scrimRange),
+      gradientScrim ? buildScrimGradient(visuals.scrimDirection, visuals.scrim, true, visuals.scrimRange) : 'none',
     )
+    this.applyScrimRegions()
+
+    // ── Independent readability layer: chat & rightbar backdrop (Plan A) ───
+    this.applyChatBackdrop(visuals, snapshot.hasMedia, bgLight, bgDark)
+    this.applyChatLayout(visuals)
 
     // ── Glass blur (decoupled from backgroundBlur) ─────────────────────────
     const glassBlur = Number.isFinite(visuals.glassBlur) ? Math.max(0, visuals.glassBlur) : 0
     const glassFilter = glassBlur > 0 ? `blur(${glassBlur}px) saturate(150%)` : 'none'
     const narrowGlassFilter = glassBlur > 0 ? `blur(${Math.min(glassBlur, 8)}px) saturate(150%)` : 'none'
-    root.style.setProperty('--dsw-theme-glass-filter', glassFilter)
-    root.style.setProperty('--dsw-theme-glass-filter-narrow', narrowGlassFilter)
-    root.style.setProperty('--dsw-theme-glass-blur', `${glassBlur}px`)
-    body.style.setProperty('--dsw-mask-blur', `blur(${glassBlur}px)`)
-    body.style.setProperty('--dsw-menu-backdrop-filter', glassFilter)
+    root.toggleAttribute('data-dsw-glass-blur', glassBlur > 0)
+    this.setRootVar('--dsw-theme-glass-filter', glassFilter)
+    this.setRootVar('--dsw-theme-glass-filter-narrow', narrowGlassFilter)
+    this.setRootVar('--dsw-theme-glass-blur', `${glassBlur}px`)
+    this.setBodyVar('--dsw-mask-blur', glassBlur > 0 ? `blur(${glassBlur}px)` : 'none')
+    this.setBodyVar('--dsw-menu-backdrop-filter', glassFilter)
 
     // ── Modal & popover surfaces (independent alpha, baked per mode) ───────
     this.applyModalAndPopoverTokens(visuals, isFlip)
 
     // ── Selection, ink and composer scoping ────────────────────────────────
     const sel = selectionColors(snapshot)
-    root.style.setProperty('--dsw-theme-selection-bg-light', sel.light.bg)
-    root.style.setProperty('--dsw-theme-selection-fg-light', sel.light.fg)
-    root.style.setProperty('--dsw-theme-selection-bg-dark', sel.dark.bg)
-    root.style.setProperty('--dsw-theme-selection-fg-dark', sel.dark.fg)
-    root.style.setProperty('--dsw-theme-bubble-selection-bg-light', sel.bubbleLight.bg)
-    root.style.setProperty('--dsw-theme-bubble-selection-fg-light', sel.bubbleLight.fg)
-    root.style.setProperty('--dsw-theme-bubble-selection-bg-dark', sel.bubbleDark.bg)
-    root.style.setProperty('--dsw-theme-bubble-selection-fg-dark', sel.bubbleDark.fg)
+    this.setRootVar('--dsw-theme-selection-bg-light', sel.light.bg)
+    this.setRootVar('--dsw-theme-selection-fg-light', sel.light.fg)
+    this.setRootVar('--dsw-theme-selection-bg-dark', sel.dark.bg)
+    this.setRootVar('--dsw-theme-selection-fg-dark', sel.dark.fg)
+    this.setRootVar('--dsw-theme-bubble-selection-bg-light', sel.bubbleLight.bg)
+    this.setRootVar('--dsw-theme-bubble-selection-fg-light', sel.bubbleLight.fg)
+    this.setRootVar('--dsw-theme-bubble-selection-bg-dark', sel.bubbleDark.bg)
+    this.setRootVar('--dsw-theme-bubble-selection-fg-dark', sel.bubbleDark.fg)
 
     const ink = bubbleInk(snapshot)
     this.applyBubbleInk('light', ink.light)
@@ -947,10 +1405,10 @@ export class ThemeApplier {
     this.applyAccentInk('dark', accentInk.dark)
 
     const primaryInk = primaryButtonInk(snapshot)
-    root.style.setProperty('--dsw-theme-primary-fill-ink-light', primaryInk.light.fill)
-    root.style.setProperty('--dsw-theme-primary-fill-ink-dark', primaryInk.dark.fill)
-    root.style.setProperty('--dsw-theme-primary-hover-ink-light', primaryInk.light.hover)
-    root.style.setProperty('--dsw-theme-primary-hover-ink-dark', primaryInk.dark.hover)
+    this.setRootVar('--dsw-theme-primary-fill-ink-light', primaryInk.light.fill)
+    this.setRootVar('--dsw-theme-primary-fill-ink-dark', primaryInk.dark.fill)
+    this.setRootVar('--dsw-theme-primary-hover-ink-light', primaryInk.light.hover)
+    this.setRootVar('--dsw-theme-primary-hover-ink-dark', primaryInk.dark.hover)
 
     this.applyComposerButtons(snapshot)
 
@@ -963,6 +1421,292 @@ export class ThemeApplier {
 
     // ── Media layers ───────────────────────────────────────────────────────
     this.syncMedia()
+  }
+
+  /** Write a CSS custom property on `<html>` only when its value changed. */
+  private setRootVar(name: string, value: string): void {
+    if (this.rootVarCache.get(name) === value) return
+    this.rootVarCache.set(name, value)
+    document.documentElement.style.setProperty(name, value)
+  }
+
+  /** Write a CSS custom property on `<body>` only when its value changed. */
+  private setBodyVar(name: string, value: string): void {
+    if (this.bodyVarCache.get(name) === value) return
+    this.bodyVarCache.set(name, value)
+    document.body.style.setProperty(name, value)
+  }
+
+  /** Create one layout-aligned custom scrim block inside the background layer. */
+  private createScrimBlock(region: string): HTMLDivElement {
+    const block = document.createElement('div')
+    block.className = 'dct-bg-scrim-block'
+    block.setAttribute('data-dct-scrim-region', region)
+    block.setAttribute('aria-hidden', 'true')
+    return block
+  }
+
+  /**
+   * Sync the custom region scrims with the current snapshot. Only active while
+   * `scrimMode === 'region'` over wallpaper; otherwise blocks are hidden and
+   * layout tracking stops.
+   */
+  private applyScrimRegions(): void {
+    const snapshot = this.snapshot
+    if (snapshot === undefined || snapshot.visuals.scrimMode !== 'region' || !snapshot.hasMedia) {
+      this.stopScrimTracking()
+      this.hideScrimBlocks()
+      return
+    }
+    if (!this.scrimTracking) this.startScrimTracking()
+    this.refreshScrimRegions()
+  }
+
+  /** Begin observing viewport/DOM layout changes that move or resize text regions. */
+  private startScrimTracking(): void {
+    this.scrimTracking = true
+    window.addEventListener('resize', this.onScrimViewportChange)
+    document.addEventListener('transitionend', this.onScrimTransitionEnd, true)
+    const frame = document.querySelector('#root [class*="_frame"]') ?? document.getElementById('root') ?? document.body
+    if (typeof ResizeObserver !== 'undefined') {
+      this.scrimResizeObserver = new ResizeObserver(this.onScrimViewportChange)
+      this.scrimResizeObserver.observe(frame)
+    }
+    if (typeof MutationObserver !== 'undefined') {
+      this.scrimMutationObserver = new MutationObserver(this.onScrimViewportChange)
+      const attrRoot = document.getElementById('root') ?? frame
+      this.scrimMutationObserver.observe(attrRoot, {
+        attributes: true,
+        subtree: true,
+        attributeFilter: [
+          'data-global-panel',
+          'data-sidebar-collapsed',
+          'data-sidebar-drawer',
+          'data-rightbar-collapsed',
+          'data-rightbar-fullscreen',
+          'data-sidebar-right-open',
+        ],
+      })
+      this.scrimMutationObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ['data-windows-titlebar', 'data-fullscreen'],
+      })
+    }
+  }
+
+  /** Disconnect every layout observer and cancel any queued refresh. */
+  private stopScrimTracking(): void {
+    if (this.scrimRaf !== 0) {
+      cancelAnimationFrame(this.scrimRaf)
+      this.scrimRaf = 0
+    }
+    window.removeEventListener('resize', this.onScrimViewportChange)
+    document.removeEventListener('transitionend', this.onScrimTransitionEnd, true)
+    this.scrimResizeObserver?.disconnect()
+    this.scrimResizeObserver = undefined
+    this.scrimMutationObserver?.disconnect()
+    this.scrimMutationObserver = undefined
+    this.scrimObserved.clear()
+    this.scrimTracking = false
+  }
+
+  /** Hide every custom scrim block and forget its last projected geometry. */
+  private hideScrimBlocks(): void {
+    for (const region of SCRIM_REGIONS) {
+      const block = this.scrimBlocks[region]
+      block.style.display = 'none'
+      block.style.removeProperty('--dct-scrim-block-alpha')
+      block.style.removeProperty('left')
+      block.style.removeProperty('top')
+      block.style.removeProperty('width')
+      block.style.removeProperty('height')
+      this.scrimSignatures[region] = ''
+    }
+    this.titlebarScrimBlock.style.display = 'none'
+    this.titlebarScrimBlock.style.removeProperty('--dct-scrim-block-alpha')
+    this.titlebarScrimBlock.style.removeProperty('left')
+    this.titlebarScrimBlock.style.removeProperty('top')
+    this.titlebarScrimBlock.style.removeProperty('width')
+    this.titlebarScrimBlock.style.removeProperty('height')
+    this.titlebarScrimSignature = ''
+  }
+
+  /** Coalesce layout change notifications into one animation-frame refresh. */
+  private scheduleScrimRefresh(): void {
+    if (this.disposed || !this.scrimTracking || this.scrimRaf !== 0) return
+    this.scrimRaf = requestAnimationFrame(() => {
+      this.scrimRaf = 0
+      this.refreshScrimRegions()
+    })
+  }
+
+  /**
+   * Re-measure every custom region and project it onto its block. DOM writes
+   * are skipped when neither the rect nor the alpha changed (chat streaming
+   * mutates the tree frequently).
+   */
+  private refreshScrimRegions(): void {
+    const snapshot = this.snapshot
+    if (this.disposed || snapshot === undefined || snapshot.visuals.scrimMode !== 'region' || !snapshot.hasMedia) {
+      return
+    }
+    const { visuals } = snapshot
+    const targets: Element[] = []
+    const rects: Record<ScrimRegion, ScrimBlockRect | null> = {
+      chat: null,
+      panel: null,
+      sidebar: null,
+      rightbar: null,
+      composer: null,
+      header: null,
+    }
+    const alphas: Record<ScrimRegion, number> = {
+      chat: 0,
+      panel: 0,
+      sidebar: 0,
+      rightbar: 0,
+      composer: 0,
+      header: 0,
+    }
+    for (const region of SCRIM_REGIONS) {
+      const alpha = clamp01(visuals[SCRIM_REGION_FIELDS[region]])
+      alphas[region] = alpha
+      if (alpha > 0) {
+        const el = queryRegionElement(region)
+        if (el !== null) {
+          targets.push(el)
+          rects[region] = measureScrimRegion(region, el)
+        }
+      }
+    }
+    // Companion Windows custom titlebar strip driven by `scrimHeader`.
+    const headerAlpha = clamp01(visuals.scrimHeader)
+    const titlebarRect = headerAlpha > 0 ? measureWindowsTitlebar() : null
+    snapAdjacentScrimRects(rects, titlebarRect)
+
+    for (const region of SCRIM_REGIONS) {
+      const alpha = alphas[region]
+      const block = this.scrimBlocks[region]
+      const rect = rects[region]
+      if (rect === null) {
+        if (this.scrimSignatures[region] !== 'hidden') {
+          block.style.display = 'none'
+          block.style.removeProperty('--dct-scrim-block-alpha')
+          this.scrimSignatures[region] = 'hidden'
+        }
+        continue
+      }
+      const signature = `${rect.left}|${rect.top}|${rect.width}|${rect.height}|${alpha}`
+      if (signature === this.scrimSignatures[region]) continue
+      this.scrimSignatures[region] = signature
+      block.style.display = 'block'
+      block.style.left = `${rect.left}px`
+      block.style.top = `${rect.top}px`
+      block.style.width = `${rect.width}px`
+      block.style.height = `${rect.height}px`
+      block.style.setProperty('--dct-scrim-block-alpha', String(alpha))
+    }
+    if (titlebarRect === null) {
+      if (this.titlebarScrimSignature !== 'hidden') {
+        this.titlebarScrimBlock.style.display = 'none'
+        this.titlebarScrimBlock.style.removeProperty('--dct-scrim-block-alpha')
+        this.titlebarScrimSignature = 'hidden'
+      }
+    } else {
+      const sig = `${titlebarRect.left}|${titlebarRect.top}|${titlebarRect.width}|${titlebarRect.height}|${headerAlpha}`
+      if (sig !== this.titlebarScrimSignature) {
+        this.titlebarScrimSignature = sig
+        this.titlebarScrimBlock.style.display = 'block'
+        this.titlebarScrimBlock.style.left = `${titlebarRect.left}px`
+        this.titlebarScrimBlock.style.top = `${titlebarRect.top}px`
+        this.titlebarScrimBlock.style.width = `${titlebarRect.width}px`
+        this.titlebarScrimBlock.style.height = `${titlebarRect.height}px`
+        this.titlebarScrimBlock.style.setProperty('--dct-scrim-block-alpha', String(headerAlpha))
+      }
+    }
+    this.observeScrimTargets(targets)
+  }
+
+  /** Keep the ResizeObserver bound to body plus the currently resolved region elements. */
+  private observeScrimTargets(targets: Element[]): void {
+    const observer = this.scrimResizeObserver
+    if (observer === undefined) return
+    const same = targets.length === this.scrimObserved.size && targets.every((target) => this.scrimObserved.has(target))
+    if (same) return
+    observer.disconnect()
+    this.scrimObserved.clear()
+    const frame = document.querySelector('#root [class*="_frame"]') ?? document.getElementById('root') ?? document.body
+    observer.observe(frame)
+    for (const target of targets) {
+      if (target === frame) continue
+      observer.observe(target)
+      this.scrimObserved.add(target)
+    }
+  }
+
+  /** Project Plan A: independent translucent backdrop behind `[data-chat-flow]`. */
+  private applyChatBackdrop(
+    visuals: VisualSettings,
+    hasMedia: boolean,
+    bgLight: string,
+    bgDark: string,
+  ): void {
+    const root = document.documentElement
+    const alpha = clamp01(visuals.chatBackdropAlpha)
+    const active = hasMedia && alpha > 0
+    root.toggleAttribute('data-dsw-chat-backdrop', active)
+    if (!active) {
+      root.style.removeProperty('--dsw-theme-chat-backdrop-light')
+      root.style.removeProperty('--dsw-theme-chat-backdrop-dark')
+      root.style.removeProperty('--dsw-theme-chat-backdrop-border-light')
+      root.style.removeProperty('--dsw-theme-chat-backdrop-border-dark')
+      return
+    }
+    const fillLight = alpha >= 1 ? bgLight : withAlpha(bgLight, alpha)
+    const fillDark = alpha >= 1 ? bgDark : withAlpha(bgDark, alpha)
+    const borderLight = isHexColor(bgLight) && isDarkColor(bgLight)
+      ? `rgba(255, 255, 255, ${roundTo(0.08 * alpha, 3)})`
+      : `rgba(15, 17, 21, ${roundTo(0.07 * alpha, 3)})`
+    const borderDark = isHexColor(bgDark) && isDarkColor(bgDark)
+      ? `rgba(255, 255, 255, ${roundTo(0.08 * alpha, 3)})`
+      : `rgba(15, 17, 21, ${roundTo(0.07 * alpha, 3)})`
+    root.style.setProperty('--dsw-theme-chat-backdrop-light', fillLight)
+    root.style.setProperty('--dsw-theme-chat-backdrop-dark', fillDark)
+    root.style.setProperty('--dsw-theme-chat-backdrop-border-light', borderLight)
+    root.style.setProperty('--dsw-theme-chat-backdrop-border-dark', borderDark)
+  }
+
+  /**
+   * Project conversation column alignment (`center` / `left` / `right` / `wide`)
+   * and optional custom width ratio (`0` = auto, or `35`–`100`%). Applies
+   * regardless of whether wallpaper media is active.
+   */
+  private applyChatLayout(visuals: VisualSettings): void {
+    const root = document.documentElement
+    const prevAlign = root.getAttribute('data-dsw-chat-align') ?? 'center'
+    const prevWidth = root.style.getPropertyValue('--dsw-theme-chat-width-ratio')
+
+    if (visuals.chatAlign === 'center') {
+      root.removeAttribute('data-dsw-chat-align')
+    } else {
+      root.setAttribute('data-dsw-chat-align', visuals.chatAlign)
+    }
+
+    const widthRatio =
+      visuals.chatAlign !== 'wide' && Number.isFinite(visuals.chatMaxWidth) && visuals.chatMaxWidth > 0
+        ? String(roundTo(visuals.chatMaxWidth / 100, 3))
+        : ''
+    if (widthRatio !== '') {
+      root.setAttribute('data-dsw-chat-width', '')
+      root.style.setProperty('--dsw-theme-chat-width-ratio', widthRatio)
+    } else {
+      root.removeAttribute('data-dsw-chat-width')
+      root.style.removeProperty('--dsw-theme-chat-width-ratio')
+    }
+
+    if (this.scrimTracking && (prevAlign !== visuals.chatAlign || prevWidth !== widthRatio)) {
+      this.scheduleScrimRefresh()
+    }
   }
 
   /** Bake modalAlpha-scoped dialog tokens and popoverAlpha-scoped menu tokens. */
@@ -1330,8 +2074,12 @@ export class ThemeApplier {
     }
     removeThemeVariables(root.style)
     removeThemeVariables(body.style)
+    this.rootVarCache.clear()
+    this.bodyVarCache.clear()
     this.layer.removeAttribute('data-dct-video')
     this.layer.removeAttribute('data-dct-tiling')
+    this.stopScrimTracking()
+    this.hideScrimBlocks()
     this.hideBlurBackdrop()
   }
 
@@ -1370,9 +2118,14 @@ export class ThemeApplier {
     window.removeEventListener('focus', this.onWindowFocus)
     this.videoEl.removeEventListener('error', this.onVideoError)
     this.videoEl.removeEventListener('loadeddata', this.onVideoLoaded)
+    this.stopScrimTracking()
 
     this.removeOverrides?.()
     this.removeOverrides = undefined
+    this.lastTokenInputKey = ''
+    this.lastTokensSignature = ''
+    this.rootVarCache.clear()
+    this.bodyVarCache.clear()
 
     this.requested.live = ''
     this.requested.poster = ''

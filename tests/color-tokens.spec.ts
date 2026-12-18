@@ -468,7 +468,11 @@ describe('buildTokenOverrides', () => {
         backgroundBlur: 10,
         backgroundOpacity: 0.3,
         scrim: 0.5,
+        scrimMode: 'region',
         scrimDirection: 'left',
+        scrimChat: 0.7,
+        scrimPanel: 0.5,
+        chatBackdropAlpha: 0.65,
         tilingMode: 'contain',
         anchor: 'top-left',
         scale: 1.2,
@@ -921,6 +925,30 @@ describe('selection and local-scope helpers', () => {
     expect(contrastRatio('#ffffff', '#999999')).toBeLessThan(BUBBLE_TEXT_MIN_CONTRAST)
     expect(lighter.light).toBe(onInk('#999999'))
     expect(lighter.light).toBe('#0f1115')
+  })
+
+  it('bubbleInk keeps dark-mode bubble text light over bright wallpapers and accounts for scrim', () => {
+    // Stock dark bubble (`panel: ''`) stays opaque dark even over a bright wallpaper with surfaceAlpha < 1.
+    const stockDarkOverBrightBg = bubbleInk(makeSnapshot({
+      hasMedia: true,
+      media: { ...EMPTY_MEDIA, kind: 'image', remoteUrl: 'https://example.com/bright.jpg', isDark: false },
+      visuals: { surfaceAlpha: 0.5, scrim: 0.72, chatBackdropAlpha: 0.25 },
+    }))
+    expect(stockDarkOverBrightBg.dark).toBe('#fafaf9')
+    expect(stockDarkOverBrightBg.light).toBe('#0f1115')
+
+    // Custom dark panel over a bright wallpaper with dark scrim also stays legible light ink.
+    const customDarkWithScrim = bubbleInk(makeSnapshot({
+      hasMedia: true,
+      media: { ...EMPTY_MEDIA, kind: 'image', remoteUrl: 'https://example.com/bright.jpg', isDark: false },
+      visuals: {
+        surfaceAlpha: 0.5,
+        scrim: 0.72,
+        chatBackdropAlpha: 0.25,
+        dark: { panel: '#1c1d21' },
+      },
+    }))
+    expect(customDarkWithScrim.dark).toBe('#fafaf9')
   })
 
   it('accentOnInk only overrides when an accent is customized', () => {

@@ -13,7 +13,8 @@ export const BACKGROUND_BLUR_MAX = 30
 export const GLASS_BLUR_MAX = 20
 export const EMPHASIS_ALPHA_MIN = 0
 export const EMPHASIS_ALPHA_MAX = 0.45
-export const SCRIM_RANGE_MIN = 0.2
+/** Scrim coverage extent: `0` = no scrim at all, `1` = solid across the whole viewport. */
+export const SCRIM_RANGE_MIN = 0
 export const SCRIM_RANGE_MAX = 1
 export const DEFAULT_SCRIM_RANGE = 0.85
 export const SCALE_MIN = 0.5
@@ -23,6 +24,9 @@ export const OFFSET_MAX = 50
 export const ROTATION_INTERVAL_MIN = 1
 export const ROTATION_INTERVAL_MAX = 1440
 export const CODE_ALPHA_FLOOR_VALUE = 0.55
+export const CHAT_MAX_WIDTH_MIN = 35
+export const CHAT_MAX_WIDTH_MAX = 100
+export const CHAT_MAX_WIDTH_STEP = 1
 
 /** Customizable color roles mapped to `--dsw-alias-*` tokens. */
 export const THEME_COLOR_ROLES = [
@@ -64,6 +68,13 @@ export const ANCHOR_POSITIONS = [
 
 export type AnchorPosition = (typeof ANCHOR_POSITIONS)[number]
 
+/**
+ * Scrim layer modes: `gradient` renders a full-viewport or directional veil;
+ * `region` renders feathered, layout-aligned per-region veils.
+ */
+export const SCRIM_MODES = ['gradient', 'region'] as const
+export type ScrimMode = (typeof SCRIM_MODES)[number]
+
 /** Six directional scrim modes for asymmetric wallpaper legibility. */
 export const SCRIM_DIRECTIONS = [
   'uniform',
@@ -76,9 +87,33 @@ export const SCRIM_DIRECTIONS = [
 
 export type ScrimDirection = (typeof SCRIM_DIRECTIONS)[number]
 
+/** Layout regions that can be dimmed independently in `region` scrim mode. */
+export const SCRIM_REGIONS = ['chat', 'panel', 'sidebar', 'rightbar', 'composer', 'header'] as const
+export type ScrimRegion = (typeof SCRIM_REGIONS)[number]
+
+/** Maps each customizable scrim region to its scalar visual setting key. */
+export const SCRIM_REGION_FIELDS = {
+  chat: 'scrimChat',
+  panel: 'scrimPanel',
+  sidebar: 'scrimSidebar',
+  rightbar: 'scrimRightbar',
+  composer: 'scrimComposer',
+  header: 'scrimHeader',
+} as const
+export type ScrimRegionField = (typeof SCRIM_REGION_FIELDS)[ScrimRegion]
+
+/** Default per-region alpha used when switching to `region` scrim mode. */
+export const DEFAULT_SCRIM_REGION_ALPHA = 0.6
+/** Default chat reading-column backdrop opacity for fresh workspaces (Plan A). */
+export const DEFAULT_CHAT_BACKDROP_ALPHA = 0.25
+
 /** Whether a profile follows the host color scheme or locks light/dark. */
 export const COLOR_SCHEME_BINDINGS = ['auto', 'light', 'dark'] as const
 export type ColorSchemeBinding = (typeof COLOR_SCHEME_BINDINGS)[number]
+
+/** Horizontal alignment modes for the conversation column & composer stack. */
+export const CHAT_ALIGNS = ['center', 'left', 'right', 'wide'] as const
+export type ChatAlign = (typeof CHAT_ALIGNS)[number]
 
 /** Scheduled rotation ordering strategy. */
 export const ROTATION_ORDERS = ['sequential', 'random'] as const
@@ -110,26 +145,26 @@ export const DEFAULT_MODE_PALETTE: ModePalette = {
   preset: '',
 }
 
-/** Initial light-mode palette (`wisteria` preset) for fresh workspaces. */
+/** Initial light-mode palette (stock host defaults) for fresh workspaces. */
 export const DEFAULT_LIGHT_PALETTE: ModePalette = {
-  accent: '#6d28d9',
-  background: '#f9f7fe',
-  panel: '#efebfc',
-  input: '#ffffff',
-  text: '#1e1633',
-  border: '#dcd3f7',
-  preset: 'wisteria',
+  accent: '',
+  background: '',
+  panel: '',
+  input: '',
+  text: '',
+  border: '',
+  preset: 'default',
 }
 
-/** Initial dark-mode palette (`aurora` preset) for fresh workspaces. */
+/** Initial dark-mode palette (stock high-contrast host defaults) for fresh workspaces. */
 export const DEFAULT_DARK_PALETTE: ModePalette = {
-  accent: '#2dd4bf',
-  background: '#0a1318',
-  panel: '#111f27',
-  input: '#172933',
-  text: '#e6f8f5',
-  border: '#223c4a',
-  preset: 'aurora',
+  accent: '',
+  background: '',
+  panel: '',
+  input: '',
+  text: '',
+  border: '',
+  preset: 'default',
 }
 
 /**
@@ -144,11 +179,27 @@ export interface VisualSettings {
   offsetY: number
   backgroundOpacity: number
   backgroundBlur: number
+  /** Global/directional veil alpha (`gradient` mode, `0`–`1`). */
   scrim: number
+  scrimMode: ScrimMode
   scrimDirection: ScrimDirection
+  /** Fraction of the viewport covered by directional/vignette scrims (`0`–`1`). */
   scrimRange: number
+  /** Per-region veil alphas (`region` mode, `0`–`1`). */
+  scrimChat: number
+  scrimPanel: number
+  scrimSidebar: number
+  scrimRightbar: number
+  scrimComposer: number
+  scrimHeader: number
   surfaceAlpha: number
   sidebarAlpha: number
+  /** Chat message column backdrop opacity (`0`–`1`, Plan A). */
+  chatBackdropAlpha: number
+  /** Horizontal alignment for the chat message column and composer stack. */
+  chatAlign: ChatAlign
+  /** Custom chat column width percentage (`0` = host auto, or `35`–`100`%). */
+  chatMaxWidth: number
   inputAlpha: number
   codeAlpha: number
   modalAlpha: number
@@ -170,10 +221,20 @@ export const SCALAR_VISUAL_KEYS = [
   'backgroundOpacity',
   'backgroundBlur',
   'scrim',
+  'scrimMode',
   'scrimDirection',
   'scrimRange',
+  'scrimChat',
+  'scrimPanel',
+  'scrimSidebar',
+  'scrimRightbar',
+  'scrimComposer',
+  'scrimHeader',
   'surfaceAlpha',
   'sidebarAlpha',
+  'chatBackdropAlpha',
+  'chatAlign',
+  'chatMaxWidth',
   'inputAlpha',
   'codeAlpha',
   'modalAlpha',
@@ -201,10 +262,20 @@ export const STOCK_VISUAL_SETTINGS: VisualSettings = {
   backgroundOpacity: 1,
   backgroundBlur: 0,
   scrim: 0,
+  scrimMode: 'gradient',
   scrimDirection: 'uniform',
   scrimRange: DEFAULT_SCRIM_RANGE,
+  scrimChat: DEFAULT_SCRIM_REGION_ALPHA,
+  scrimPanel: DEFAULT_SCRIM_REGION_ALPHA,
+  scrimSidebar: DEFAULT_SCRIM_REGION_ALPHA,
+  scrimRightbar: DEFAULT_SCRIM_REGION_ALPHA,
+  scrimComposer: DEFAULT_SCRIM_REGION_ALPHA,
+  scrimHeader: DEFAULT_SCRIM_REGION_ALPHA,
   surfaceAlpha: 1,
   sidebarAlpha: 1,
+  chatBackdropAlpha: 0,
+  chatAlign: 'center',
+  chatMaxWidth: 0,
   inputAlpha: 1,
   codeAlpha: 1,
   modalAlpha: 1,
@@ -225,17 +296,27 @@ export const DEFAULT_VISUAL_SETTINGS: VisualSettings = {
   offsetY: 0,
   backgroundOpacity: 1,
   backgroundBlur: 0,
-  scrim: 0.75,
+  scrim: 0.72,
+  scrimMode: 'gradient',
   scrimDirection: 'uniform',
   scrimRange: DEFAULT_SCRIM_RANGE,
-  surfaceAlpha: 0.75,
-  sidebarAlpha: 0.25,
+  scrimChat: DEFAULT_SCRIM_REGION_ALPHA,
+  scrimPanel: DEFAULT_SCRIM_REGION_ALPHA,
+  scrimSidebar: 0.45,
+  scrimRightbar: DEFAULT_SCRIM_REGION_ALPHA,
+  scrimComposer: DEFAULT_SCRIM_REGION_ALPHA,
+  scrimHeader: 0.45,
+  surfaceAlpha: 0.5,
+  sidebarAlpha: 0.38,
+  chatBackdropAlpha: DEFAULT_CHAT_BACKDROP_ALPHA,
+  chatAlign: 'left',
+  chatMaxWidth: 80,
   inputAlpha: 1,
   codeAlpha: 1,
-  modalAlpha: 1,
+  modalAlpha: 0.75,
   popoverAlpha: 1,
   glassBlur: 0,
-  emphasisAlpha: 0.14,
+  emphasisAlpha: 0.2,
   colorSchemeBinding: 'dark',
   light: { ...DEFAULT_LIGHT_PALETTE },
   dark: { ...DEFAULT_DARK_PALETTE },
@@ -553,6 +634,12 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
+function sanitizeChatMaxWidth(value: unknown, fallback: number): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback
+  if (value <= 0) return 0
+  return Math.round(clamp(value, CHAT_MAX_WIDTH_MIN, CHAT_MAX_WIDTH_MAX))
+}
+
 function readNum(source: Record<string, unknown>, key: string, fallback: number, min: number, max: number): number {
   const val = source[key]
   if (typeof val === 'number' && Number.isFinite(val)) return clamp(val, min, max)
@@ -604,6 +691,29 @@ export function sanitizePartialPalette(raw: unknown): Partial<ModePalette> | und
   return hasAny ? out : undefined
 }
 
+/** Parse `scrimMode`, accepting transitional `'full' | 'custom'` aliases. */
+function parseScrimMode(raw: unknown): ScrimMode | undefined {
+  if (typeof raw !== 'string') return undefined
+  if ((SCRIM_MODES as readonly string[]).includes(raw)) return raw as ScrimMode
+  if (raw === 'full') return 'gradient'
+  if (raw === 'custom') return 'region'
+  return undefined
+}
+
+/**
+ * Legacy v1 configs relied on a positive global/directional `scrim` without
+ * knowing about `chatBackdropAlpha`. Keep the omitted backdrop layer at `0` so
+ * upgraded workspaces do not double-darken unexpectedly.
+ */
+function isLegacyScrimOnlyConfig(src: Record<string, unknown>): boolean {
+  return (
+    src.chatBackdropAlpha === undefined
+    && typeof src.scrim === 'number'
+    && Number.isFinite(src.scrim)
+    && src.scrim > 0
+  )
+}
+
 export function sanitizeVisualSettings(raw: unknown): VisualSettings {
   const base: VisualSettings = {
     ...DEFAULT_VISUAL_SETTINGS,
@@ -614,6 +724,7 @@ export function sanitizeVisualSettings(raw: unknown): VisualSettings {
   const src = raw as Record<string, unknown>
   const hasLightObject = typeof src.light === 'object' && src.light !== null && !Array.isArray(src.light)
   const hasDarkObject = typeof src.dark === 'object' && src.dark !== null && !Array.isArray(src.dark)
+  const legacyScrimOnly = isLegacyScrimOnlyConfig(src)
   return {
     tilingMode: readEnum(src, 'tilingMode', TILING_MODES, base.tilingMode),
     anchor: readEnum(src, 'anchor', ANCHOR_POSITIONS, base.anchor),
@@ -623,10 +734,20 @@ export function sanitizeVisualSettings(raw: unknown): VisualSettings {
     backgroundOpacity: readNum(src, 'backgroundOpacity', base.backgroundOpacity, 0, 1),
     backgroundBlur: readNum(src, 'backgroundBlur', base.backgroundBlur, 0, BACKGROUND_BLUR_MAX),
     scrim: readNum(src, 'scrim', base.scrim, 0, 1),
+    scrimMode: parseScrimMode(src.scrimMode) ?? (legacyScrimOnly ? 'gradient' : base.scrimMode),
     scrimDirection: readEnum(src, 'scrimDirection', SCRIM_DIRECTIONS, base.scrimDirection),
     scrimRange: readNum(src, 'scrimRange', base.scrimRange, SCRIM_RANGE_MIN, SCRIM_RANGE_MAX),
+    scrimChat: readNum(src, 'scrimChat', base.scrimChat, 0, 1),
+    scrimPanel: readNum(src, 'scrimPanel', base.scrimPanel, 0, 1),
+    scrimSidebar: readNum(src, 'scrimSidebar', base.scrimSidebar, 0, 1),
+    scrimRightbar: readNum(src, 'scrimRightbar', base.scrimRightbar, 0, 1),
+    scrimComposer: readNum(src, 'scrimComposer', base.scrimComposer, 0, 1),
+    scrimHeader: readNum(src, 'scrimHeader', base.scrimHeader, 0, 1),
     surfaceAlpha: readNum(src, 'surfaceAlpha', base.surfaceAlpha, 0, 1),
     sidebarAlpha: readNum(src, 'sidebarAlpha', base.sidebarAlpha, 0, 1),
+    chatBackdropAlpha: readNum(src, 'chatBackdropAlpha', legacyScrimOnly ? 0 : base.chatBackdropAlpha, 0, 1),
+    chatAlign: readEnum(src, 'chatAlign', CHAT_ALIGNS, base.chatAlign),
+    chatMaxWidth: sanitizeChatMaxWidth(src.chatMaxWidth, base.chatMaxWidth),
     inputAlpha: readNum(src, 'inputAlpha', base.inputAlpha, 0, 1),
     codeAlpha: readNum(src, 'codeAlpha', base.codeAlpha, 0, 1),
     modalAlpha: readNum(src, 'modalAlpha', base.modalAlpha, 0, 1),
@@ -659,14 +780,32 @@ export function sanitizeVisualOverrides(raw: unknown): VisualOverrides {
     out.backgroundBlur = clamp(src.backgroundBlur, 0, BACKGROUND_BLUR_MAX)
   }
   if (typeof src.scrim === 'number' && Number.isFinite(src.scrim)) out.scrim = clamp(src.scrim, 0, 1)
+  const parsedMode = parseScrimMode(src.scrimMode)
+  if (parsedMode !== undefined) out.scrimMode = parsedMode
   if (typeof src.scrimDirection === 'string' && (SCRIM_DIRECTIONS as readonly string[]).includes(src.scrimDirection)) {
     out.scrimDirection = src.scrimDirection as ScrimDirection
   }
   if (typeof src.scrimRange === 'number' && Number.isFinite(src.scrimRange)) {
     out.scrimRange = clamp(src.scrimRange, SCRIM_RANGE_MIN, SCRIM_RANGE_MAX)
   }
+  for (const region of SCRIM_REGIONS) {
+    const key = SCRIM_REGION_FIELDS[region]
+    const value = src[key]
+    if (typeof value === 'number' && Number.isFinite(value)) {
+      out[key] = clamp(value, 0, 1)
+    }
+  }
   if (typeof src.surfaceAlpha === 'number' && Number.isFinite(src.surfaceAlpha)) out.surfaceAlpha = clamp(src.surfaceAlpha, 0, 1)
   if (typeof src.sidebarAlpha === 'number' && Number.isFinite(src.sidebarAlpha)) out.sidebarAlpha = clamp(src.sidebarAlpha, 0, 1)
+  if (typeof src.chatBackdropAlpha === 'number' && Number.isFinite(src.chatBackdropAlpha)) {
+    out.chatBackdropAlpha = clamp(src.chatBackdropAlpha, 0, 1)
+  }
+  if (typeof src.chatAlign === 'string' && (CHAT_ALIGNS as readonly string[]).includes(src.chatAlign)) {
+    out.chatAlign = src.chatAlign as ChatAlign
+  }
+  if (typeof src.chatMaxWidth === 'number' && Number.isFinite(src.chatMaxWidth)) {
+    out.chatMaxWidth = sanitizeChatMaxWidth(src.chatMaxWidth, 0)
+  }
   if (typeof src.inputAlpha === 'number' && Number.isFinite(src.inputAlpha)) out.inputAlpha = clamp(src.inputAlpha, 0, 1)
   if (typeof src.codeAlpha === 'number' && Number.isFinite(src.codeAlpha)) out.codeAlpha = clamp(src.codeAlpha, 0, 1)
   if (typeof src.modalAlpha === 'number' && Number.isFinite(src.modalAlpha)) out.modalAlpha = clamp(src.modalAlpha, 0, 1)
@@ -909,10 +1048,20 @@ export function mergeVisualSettings(globalDefaults: VisualSettings, overrides?: 
     backgroundOpacity: overrides.backgroundOpacity ?? globalDefaults.backgroundOpacity,
     backgroundBlur: overrides.backgroundBlur ?? globalDefaults.backgroundBlur,
     scrim: overrides.scrim ?? globalDefaults.scrim,
+    scrimMode: overrides.scrimMode ?? globalDefaults.scrimMode,
     scrimDirection: overrides.scrimDirection ?? globalDefaults.scrimDirection,
     scrimRange: overrides.scrimRange ?? globalDefaults.scrimRange,
+    scrimChat: overrides.scrimChat ?? globalDefaults.scrimChat,
+    scrimPanel: overrides.scrimPanel ?? globalDefaults.scrimPanel,
+    scrimSidebar: overrides.scrimSidebar ?? globalDefaults.scrimSidebar,
+    scrimRightbar: overrides.scrimRightbar ?? globalDefaults.scrimRightbar,
+    scrimComposer: overrides.scrimComposer ?? globalDefaults.scrimComposer,
+    scrimHeader: overrides.scrimHeader ?? globalDefaults.scrimHeader,
     surfaceAlpha: overrides.surfaceAlpha ?? globalDefaults.surfaceAlpha,
     sidebarAlpha: overrides.sidebarAlpha ?? globalDefaults.sidebarAlpha,
+    chatBackdropAlpha: overrides.chatBackdropAlpha ?? globalDefaults.chatBackdropAlpha,
+    chatAlign: overrides.chatAlign ?? globalDefaults.chatAlign,
+    chatMaxWidth: overrides.chatMaxWidth ?? globalDefaults.chatMaxWidth,
     inputAlpha: overrides.inputAlpha ?? globalDefaults.inputAlpha,
     codeAlpha: overrides.codeAlpha ?? globalDefaults.codeAlpha,
     modalAlpha: overrides.modalAlpha ?? globalDefaults.modalAlpha,

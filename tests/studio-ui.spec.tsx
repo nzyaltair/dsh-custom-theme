@@ -27,6 +27,8 @@ import {
 } from '../src/theme-schema.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { createDefaultWorkspace, type ThemeStudioActions, type ThemeStudioState, type ThemeStudioStoreActions } from '../src/client/store.ts'
+import { ThemeHeaderTunerButton, type ThemeHeaderTunerButtonProps } from '../src/client/ThemeHeaderTunerButton.tsx'
+import { ThemeLiveTuner } from '../src/client/ThemeLiveTuner.tsx'
 import { ThemeSidebarIcon } from '../src/client/ThemeSidebarIcon.tsx'
 import { ThemeStudioPage } from '../src/client/ThemeStudioPage.tsx'
 import { LOCALE_NS, PANEL_ID, STORAGE_KEY, apply } from '../src/client/index.ts'
@@ -316,10 +318,20 @@ describe('apply(ctx) slot registration and lifecycle', () => {
     harnesses.push(harness)
     apply(harness.ctx)
 
-    // Exactly two registrations, in order, and nothing in settings.general.item.
-    expect(harness.registrations.map((item) => item.name)).toEqual(['sidebar.panellist', 'main'])
+    // Four registrations, in order, and nothing in settings.general.item.
+    expect(harness.registrations.map((item) => item.name)).toEqual([
+      'sidebar.panellist',
+      'main',
+      'shell.overlay',
+      'conversation.session.header.utilities',
+    ])
     expect(harness.registrations.some((item) => item.name === 'settings.general.item')).toBe(false)
-    expect(harness.injectCalls).toEqual(['sidebar.panellist', 'main'])
+    expect(harness.injectCalls).toEqual([
+      'sidebar.panellist',
+      'main',
+      'shell.overlay',
+      'conversation.session.header.utilities',
+    ])
 
     const sidebar = harness.registrations[0]!
     expect(sidebar.spec.id).toBe(PANEL_ID)
@@ -335,6 +347,17 @@ describe('apply(ctx) slot registration and lifecycle', () => {
     expect(main.spec.locale).toBe(LOCALE_NS)
     expect(main.spec.store).toBeDefined()
     expect(main.spec.inject).toBeTypeOf('function')
+
+    const overlay = harness.registrations[2]!
+    expect(overlay.spec.id).toBe(PANEL_ID)
+    expect(overlay.spec.locale).toBe(LOCALE_NS)
+    expect(overlay.spec.store).toBe(main.spec.store)
+    expect(overlay.component).toBe(ThemeLiveTuner)
+
+    const headerUtility = harness.registrations[3]!
+    expect(headerUtility.spec.id).toBe(PANEL_ID)
+    expect(headerUtility.spec.store).toBeUndefined()
+    expect(headerUtility.component).toBe(ThemeHeaderTunerButton)
 
     // Locale namespace registration + binding, with both complete dictionaries.
     expect(harness.localeRegistrations).toHaveLength(1)
@@ -375,6 +398,9 @@ describe('apply(ctx) slot registration and lifecycle', () => {
       'importBundle',
       'resetWorkspace',
       'rotateNow',
+      'openLiveTuner',
+      'closeLiveTuner',
+      'toggleLiveTuner',
     ]) {
       expect(injected[key], `missing action ${key}`).toBeTypeOf('function')
     }
@@ -385,7 +411,7 @@ describe('apply(ctx) slot registration and lifecycle', () => {
     expect(mocks.appliers[0]!.dispose).toHaveBeenCalledTimes(1)
     expect(mocks.schedulers[0]!.dispose).toHaveBeenCalledTimes(1)
     expect(harness.localeDisposed()).toBe(1)
-    expect(harness.slotDisposers).toHaveLength(2)
+    expect(harness.slotDisposers).toHaveLength(4)
     for (const disposer of harness.slotDisposers) expect(disposer).toHaveBeenCalledTimes(1)
 
     const removedNames = removeSpy.mock.calls.map((call) => String(call[0]))
@@ -634,6 +660,47 @@ describe('tiling, scrim and slider controls', () => {
     fireEvent.change(scrimRange, { target: { value: '0.95' } })
     expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.scrimRange).toBe(0.95)
     expect(scrimRange.getAttribute('aria-valuetext')).toBe('95%')
+    expect(scrimRange.getAttribute('min')).toBe('0')
+    expect(scrimRange.getAttribute('max')).toBe('1')
+    fireEvent.change(scrimRange, { target: { value: '0' } })
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.scrimRange).toBe(0)
+    expect(scrimRange.getAttribute('aria-valuetext')).toBe('0%')
+
+    // Uniform mode ignores range: the slider is hidden and an explanatory note is shown instead.
+    fireEvent.click(within(scrimGroup).getByRole('button', { name: en['scrim.uniform'] }))
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.scrimDirection).toBe('uniform')
+    expect(screen.queryByRole('slider', { name: en['slider.scrimRange'] })).toBeNull()
+    expect(screen.getByText(en['scrim.uniformRangeNote'])).toBeTruthy()
+    fireEvent.click(within(scrimGroup).getByRole('button', { name: en['scrim.left'] }))
+    expect(screen.getByRole('slider', { name: en['slider.scrimRange'] })).toBeTruthy()
+
+    // Scrim mode switch toggles between gradient scrim and per-region scrim.
+    const scrimModeGroup = screen.getByRole('group', { name: en['scrim.mode.label'] })
+    fireEvent.click(within(scrimModeGroup).getByRole('button', { name: en['scrim.mode.region'] }))
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.scrimMode).toBe('region')
+    expect(screen.queryByRole('group', { name: en['scrim.label'] })).toBeNull()
+    const chatScrim = screen.getByRole('slider', { name: en['slider.scrimChat'] })
+    fireEvent.change(chatScrim, { target: { value: '0.45' } })
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.scrimChat).toBe(0.45)
+    expect(chatScrim.getAttribute('aria-valuetext')).toBe('45%')
+    const panelScrim = screen.getByRole('slider', { name: en['slider.scrimPanel'] })
+    fireEvent.change(panelScrim, { target: { value: '0.7' } })
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.scrimPanel).toBe(0.7)
+    expect(screen.getByRole('slider', { name: en['slider.scrimSidebar'] })).toBeTruthy()
+    expect(screen.getByRole('slider', { name: en['slider.scrimRightbar'] })).toBeTruthy()
+    expect(screen.getByRole('slider', { name: en['slider.scrimComposer'] })).toBeTruthy()
+    expect(screen.getByRole('slider', { name: en['slider.scrimHeader'] })).toBeTruthy()
+    fireEvent.click(within(scrimModeGroup).getByRole('button', { name: en['scrim.mode.gradient'] }))
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.scrimMode).toBe('gradient')
+
+    // Chat column backdrop slider (Plan A) lives independently inside Surfaces & Glass.
+    const glassToggle = screen.getByRole('button', { name: new RegExp(en['inspector.sectionGlass']) })
+    fireEvent.click(glassToggle)
+    const chatBackdrop = screen.getByRole('slider', { name: en['slider.chatBackdropAlpha'] })
+    fireEvent.change(chatBackdrop, { target: { value: '0.5' } })
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.chatBackdropAlpha).toBe(0.5)
+    expect(chatBackdrop.getAttribute('aria-valuetext')).toBe('50%')
+    expect(document.querySelector('[data-dct-studio]')).not.toBeNull()
 
     // Slider drags mark <body data-dsw-sliding> and clear it on release.
     const scale = screen.getByRole('slider', { name: en['slider.scale'] })
@@ -650,6 +717,24 @@ describe('tiling, scrim and slider controls', () => {
     expect(within(anchorGroup).getAllByRole('button')).toHaveLength(9)
     fireEvent.click(within(anchorGroup).getByRole('button', { name: en['anchor.top'] }))
     expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.anchor).toBe('top')
+
+    // Chat alignment segmented control + custom width slider (with Auto notch and wide-mode note).
+    const chatAlignGroup = screen.getByRole('group', { name: en['chatAlign.label'] })
+    expect(within(chatAlignGroup).getAllByRole('button')).toHaveLength(4)
+    fireEvent.click(within(chatAlignGroup).getByRole('button', { name: en['chatAlign.left'] }))
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.chatAlign).toBe('left')
+    const chatWidthSlider = screen.getByRole('slider', { name: en['slider.chatMaxWidth'] })
+    expect(chatWidthSlider.getAttribute('aria-valuetext')).toBe('80%')
+    fireEvent.change(chatWidthSlider, { target: { value: '62' } })
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.chatMaxWidth).toBe(62)
+    expect(chatWidthSlider.getAttribute('aria-valuetext')).toBe('62%')
+    fireEvent.change(chatWidthSlider, { target: { value: '34' } })
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.chatMaxWidth).toBe(0)
+    expect(chatWidthSlider.getAttribute('aria-valuetext')).toBe(en['chatWidth.auto'])
+    fireEvent.click(within(chatAlignGroup).getByRole('button', { name: en['chatAlign.wide'] }))
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.overrides.chatAlign).toBe('wide')
+    expect(screen.queryByRole('slider', { name: en['slider.chatMaxWidth'] })).toBeNull()
+    expect(screen.getByText(en['chatWidth.wideNote'])).toBeTruthy()
   })
 })
 
@@ -900,5 +985,126 @@ describe('apply(ctx) runtime wiring', () => {
     expect(merged).toHaveLength(2)
     expect(new Set(merged.map((profile) => profile.id)).size).toBe(2)
     expect(merged.map((profile) => profile.name)).toEqual(['From Other Tab', 'From Other Tab'])
+  })
+})
+
+// ── Floating Live Theme Tuner (`shell.overlay` + header trigger) ────────────
+
+describe('floating Live Theme Tuner overlay and triggers', () => {
+  it('opens from header trigger, Alt+Shift+E, and Studio button, and tunes all 4 tabs live', () => {
+    const selectPanel = vi.fn()
+    seedWorkspace({
+      activeProfileId: 'p1',
+      profiles: [
+        makeProfile('p1', 'Aurora', {
+          inRotation: true,
+          media: { ...EMPTY_MEDIA, kind: 'image', blobKey: 'blob-a', dominantAccent: '#38bdf8' },
+        }),
+        makeProfile('p2', 'Sakura', {
+          inRotation: true,
+          media: { ...EMPTY_MEDIA, kind: 'image', blobKey: 'blob-b' },
+        }),
+      ],
+    })
+    const harness = createHarness()
+    ;(harness.ctx as unknown as { get: (name: string) => unknown }).get = (name) =>
+      name === 'layout' ? { selectPanel } : undefined
+    harnesses.push(harness)
+    apply(harness.ctx)
+
+    const main = harness.registrations.find((r) => r.name === 'main')!
+    const overlay = harness.registrations.find((r) => r.name === 'shell.overlay')!
+    const headerSlot = harness.registrations.find((r) => r.name === 'conversation.session.header.utilities')!
+
+    const instance = (overlay.spec.store as StoreEngineHandle).create()
+    const studioActions = (main.spec.inject as (a: ThemeStudioStoreActions) => ThemeStudioActions)(instance.actions)
+    const overlayActions = (overlay.spec.inject as (a: ThemeStudioStoreActions) => ThemeStudioActions)(instance.actions)
+    const headerProps = (headerSlot.spec.inject as () => Omit<ThemeHeaderTunerButtonProps, 't'>)()
+    activeStoreInstance = instance
+
+    render(
+      <>
+        <ThemeHeaderTunerButton {...headerProps} t={t} />
+        <ThemeLiveTuner useStore={useTestStore} t={t} {...overlayActions} />
+      </>,
+    )
+
+    // Closed by default: zero floating DOM.
+    const headerBtn = screen.getByTestId('live-tuner-header-trigger')
+    expect(headerBtn.getAttribute('aria-pressed')).toBe('false')
+    expect(screen.queryByTestId('live-tuner')).toBeNull()
+
+    // Clicking header button opens the floating tuner; Alt+Shift+E toggles it closed and open again.
+    fireEvent.click(headerBtn)
+    expect(headerBtn.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getByTestId('live-tuner').hasAttribute('data-dct-studio')).toBe(true)
+    expect(screen.getByTestId('live-tuner').hasAttribute('data-dct-live-tuner')).toBe(true)
+
+    fireEvent.keyDown(window, { key: 'E', code: 'KeyE', altKey: true, shiftKey: true })
+    expect(screen.queryByTestId('live-tuner')).toBeNull()
+    expect(headerBtn.getAttribute('aria-pressed')).toBe('false')
+
+    // Studio "Live Tuner" action opens the overlay and returns from Theme Studio to chat.
+    act(() => studioActions.openLiveTuner(true))
+    expect(selectPanel).toHaveBeenCalledWith(null)
+    const tuner = screen.getByTestId('live-tuner')
+
+    // Switch editing scope to Current Theme and test Scrim tab controls.
+    const targetGroup = within(tuner).getByRole('group', { name: en['tuner.targetLabel'] })
+    fireEvent.click(within(targetGroup).getByRole('button', { name: en['tuner.targetProfile'] }))
+    const scrimSlider = within(tuner).getByRole('slider', { name: en['slider.scrim'] })
+    fireEvent.pointerDown(scrimSlider)
+    expect(document.body.hasAttribute('data-dsw-sliding')).toBe(true)
+    fireEvent.change(scrimSlider, { target: { value: '0.7' } })
+    fireEvent.pointerUp(scrimSlider)
+    expect(document.body.hasAttribute('data-dsw-sliding')).toBe(false)
+    expect(instance.getSnapshot().workspace.profiles[0]!.overrides.scrim).toBe(0.7)
+    expect(latestSnapshot().visuals.scrim).toBe(0.7)
+
+    // Switch to Glass tab and adjust chat backdrop live.
+    fireEvent.click(within(tuner).getByRole('tab', { name: en['tuner.tabGlass'] }))
+    const backdropSlider = within(tuner).getByRole('slider', { name: en['slider.chatBackdropAlpha'] })
+    fireEvent.change(backdropSlider, { target: { value: '0.45' } })
+    expect(instance.getSnapshot().workspace.profiles[0]!.overrides.chatBackdropAlpha).toBe(0.45)
+
+    // Switch to Framing tab and pick tile mode.
+    fireEvent.click(within(tuner).getByRole('tab', { name: en['tuner.tabFraming'] }))
+    fireEvent.click(within(tuner).getByRole('button', { name: en['tiling.tile'] }))
+    expect(instance.getSnapshot().workspace.profiles[0]!.overrides.tilingMode).toBe('tile')
+    const tunerAlignGroup = within(tuner).getByRole('group', { name: en['chatAlign.label'] })
+    fireEvent.click(within(tunerAlignGroup).getByRole('button', { name: en['chatAlign.right'] }))
+    expect(instance.getSnapshot().workspace.profiles[0]!.overrides.chatAlign).toBe('right')
+    expect(latestSnapshot().visuals.chatAlign).toBe('right')
+    const tunerWidthSlider = within(tuner).getByRole('slider', { name: en['slider.chatMaxWidth'] })
+    fireEvent.change(tunerWidthSlider, { target: { value: '70' } })
+    expect(instance.getSnapshot().workspace.profiles[0]!.overrides.chatMaxWidth).toBe(70)
+    expect(latestSnapshot().visuals.chatMaxWidth).toBe(70)
+
+    // Switch to Colors tab and apply a dark preset.
+    fireEvent.click(within(tuner).getByRole('tab', { name: en['tuner.tabColors'] }))
+    // Translated color role labels & dark-mode stock seed swatches (never raw `role.*` keys or white dark-mode seeds).
+    expect(within(tuner).queryByText('role.accent')).toBeNull()
+    expect(within(tuner).getByLabelText(en['colors.role.accent'])).toBeTruthy()
+    expect((within(tuner).getByLabelText(en['colors.role.background']) as HTMLInputElement).value).toBe('#141519')
+    expect((within(tuner).getByLabelText(en['colors.role.text']) as HTMLInputElement).value).toBe('#e8eaed')
+    fireEvent.click(within(tuner).getByRole('button', { name: en['presets.dark.tokyo'] }))
+    expect(instance.getSnapshot().workspace.profiles[0]!.overrides.dark?.preset).toBe('tokyo')
+
+    // Dragging the header updates the floating transform.
+    const dragHandle = screen.getByTestId('live-tuner-drag-handle')
+    fireEvent.pointerDown(dragHandle, { button: 0, clientX: 500, clientY: 100, pointerId: 1 })
+    fireEvent.pointerMove(dragHandle, { clientX: 440, clientY: 150, pointerId: 1 })
+    fireEvent.pointerUp(dragHandle, { pointerId: 1 })
+    expect(tuner.style.transform).toMatch(/^translate3d\(-60px, 50px, 0(px)?\)$/)
+
+    // Collapsing to pill hides tabs and expanding restores them.
+    fireEvent.click(within(tuner).getByRole('button', { name: en['tuner.minimize'] }))
+    expect(within(tuner).queryByRole('tablist', { name: en['tuner.title'] })).toBeNull()
+    fireEvent.click(within(tuner).getByRole('button', { name: en['tuner.expand'] }))
+    expect(within(tuner).getByRole('tablist', { name: en['tuner.title'] })).toBeTruthy()
+
+    // Escape closes the tuner cleanly.
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(screen.queryByTestId('live-tuner')).toBeNull()
   })
 })

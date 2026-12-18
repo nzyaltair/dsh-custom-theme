@@ -24,6 +24,7 @@ import {
   DEFAULT_VISUAL_SETTINGS,
   EMPTY_MEDIA,
   SCRIM_DIRECTIONS,
+  SCRIM_REGIONS,
   STOCK_VISUAL_SETTINGS,
   TILING_MODES,
   WORKSPACE_VERSION,
@@ -120,35 +121,63 @@ describe('buildScrimGradient', () => {
 
   it('fades alpha at the anchored edge to transparent towards the other side', () => {
     expect(buildScrimGradient('left', 0.5, false)).toBe(
-      'linear-gradient(to right, rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0.5) 56%, rgba(255, 255, 255, 0) 100%)',
+      'linear-gradient(to right, rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0.5) 72%, rgba(255, 255, 255, 0) 85%)',
     )
     expect(buildScrimGradient('right', 0.5, true)).toBe(
-      'linear-gradient(to right, rgba(8, 10, 18, 0) 0%, rgba(8, 10, 18, 0.5) 44%, rgba(8, 10, 18, 0.5) 100%)',
+      'linear-gradient(to right, rgba(8, 10, 18, 0) 15%, rgba(8, 10, 18, 0.5) 28%, rgba(8, 10, 18, 0.5) 100%)',
     )
     expect(buildScrimGradient('top', 0.25, false)).toBe(
-      'linear-gradient(to bottom, rgba(255, 255, 255, 0.25) 0%, rgba(255, 255, 255, 0.25) 56%, rgba(255, 255, 255, 0) 100%)',
+      'linear-gradient(to bottom, rgba(255, 255, 255, 0.25) 0%, rgba(255, 255, 255, 0.25) 72%, rgba(255, 255, 255, 0) 85%)',
     )
     expect(buildScrimGradient('bottom', 0.25, true)).toBe(
-      'linear-gradient(to bottom, rgba(8, 10, 18, 0) 0%, rgba(8, 10, 18, 0.25) 44%, rgba(8, 10, 18, 0.25) 100%)',
+      'linear-gradient(to bottom, rgba(8, 10, 18, 0) 15%, rgba(8, 10, 18, 0.25) 28%, rgba(8, 10, 18, 0.25) 100%)',
     )
-    // Compact range (20%) keeps a tight edge fade; max range (100%) extends full-strength hold to 75%.
+    // Range is the coverage extent: 20% holds solid for its first 4% (r²), fades to clear at 20%,
+    // and leaves the remaining 80% completely untouched.
     expect(buildScrimGradient('left', 0.5, false, 0.2)).toBe(
-      'linear-gradient(to right, rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0) 40%)',
+      'linear-gradient(to right, rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0.5) 4%, rgba(255, 255, 255, 0) 20%)',
     )
-    expect(buildScrimGradient('left', 0.5, true, 1)).toBe(
-      'linear-gradient(to right, rgba(8, 10, 18, 0.5) 0%, rgba(8, 10, 18, 0.5) 75%, rgba(8, 10, 18, 0) 100%)',
+  })
+
+  it('covers nothing at 0% range for gradient directions', () => {
+    for (const direction of ['left', 'right', 'top', 'bottom', 'vignette'] as const) {
+      expect(buildScrimGradient(direction, 0.5, false, 0)).toBe('none')
+      expect(buildScrimGradient(direction, 0.5, true, 0)).toBe('none')
+      expect(buildScrimGradient(direction, 0.5, true, -0.3)).toBe('none')
+    }
+    // Uniform always covers the whole viewport and ignores range.
+    expect(buildScrimGradient('uniform', 0.5, false, 0)).toBe(
+      'linear-gradient(rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0.5) 100%)',
     )
+  })
+
+  it('covers the entire viewport at 100% range for every direction', () => {
+    for (const direction of SCRIM_DIRECTIONS) {
+      expect(buildScrimGradient(direction, 0.5, false, 1)).toBe(
+        'linear-gradient(rgba(255, 255, 255, 0.5) 0%, rgba(255, 255, 255, 0.5) 100%)',
+      )
+      expect(buildScrimGradient(direction, 0.5, true, 1)).toBe(
+        'linear-gradient(rgba(8, 10, 18, 0.5) 0%, rgba(8, 10, 18, 0.5) 100%)',
+      )
+    }
   })
 
   it('builds a vignette that is clear at the centre and tinted at the edge', () => {
     expect(buildScrimGradient('vignette', 0.4, false)).toBe(
-      'radial-gradient(ellipse at center, rgba(255, 255, 255, 0) 10%, rgba(255, 255, 255, 0.4) 73%)',
+      'radial-gradient(ellipse at center, rgba(255, 255, 255, 0) 15%, rgba(255, 255, 255, 0.4) 28%)',
     )
     expect(buildScrimGradient('vignette', 0.4, true)).toBe(
-      'radial-gradient(ellipse at center, rgba(8, 10, 18, 0) 10%, rgba(8, 10, 18, 0.4) 73%)',
+      'radial-gradient(ellipse at center, rgba(8, 10, 18, 0) 15%, rgba(8, 10, 18, 0.4) 28%)',
+    )
+    // The tinted ring reaches inward by `range`: solid for its inner r² of radial distance.
+    expect(buildScrimGradient('vignette', 0.4, true, 0.95)).toBe(
+      'radial-gradient(ellipse at center, rgba(8, 10, 18, 0) 5%, rgba(8, 10, 18, 0.4) 10%)',
+    )
+    expect(buildScrimGradient('vignette', 0.4, true, 0.5)).toBe(
+      'radial-gradient(ellipse at center, rgba(8, 10, 18, 0) 50%, rgba(8, 10, 18, 0.4) 75%)',
     )
     expect(buildScrimGradient('vignette', 0.4, true, 1)).toBe(
-      'radial-gradient(ellipse at center, rgba(8, 10, 18, 0) 0%, rgba(8, 10, 18, 0.4) 65%)',
+      'linear-gradient(rgba(8, 10, 18, 0.4) 0%, rgba(8, 10, 18, 0.4) 100%)',
     )
   })
 })
@@ -239,14 +268,26 @@ describe('ThemeApplier', () => {
     expect(layer?.querySelector(':scope > .dct-bg-image')).not.toBeNull()
     expect(layer?.querySelector(':scope > video.dct-bg-video')).not.toBeNull()
     expect(layer?.querySelector(':scope > .dct-bg-scrim')).not.toBeNull()
-    // DOM order defines stacking: fallback, blur backdrop, image, video, scrim.
+    // DOM order defines stacking: fallback, blur backdrop, image, video, scrim, 6 per-region blocks, then titlebar block.
     expect([...(layer?.children ?? [])].map((child) => child.className)).toEqual([
       'dct-bg-fallback',
       'dct-bg-blur-backdrop',
       'dct-bg-image',
       'dct-bg-video',
       'dct-bg-scrim',
+      'dct-bg-scrim-block',
+      'dct-bg-scrim-block',
+      'dct-bg-scrim-block',
+      'dct-bg-scrim-block',
+      'dct-bg-scrim-block',
+      'dct-bg-scrim-block',
+      'dct-bg-scrim-block',
     ])
+    expect(
+      [...(layer?.querySelectorAll(':scope > .dct-bg-scrim-block') ?? [])].map((el) =>
+        el.getAttribute('data-dct-scrim-region'),
+      ),
+    ).toEqual([...SCRIM_REGIONS, 'titlebar'])
 
     const css = style?.textContent ?? ''
     expect(css).toContain(`#${BG_LAYER_ID} {`)
@@ -255,6 +296,7 @@ describe('ThemeApplier', () => {
     expect(css).not.toMatch(/#root\s*\{/)
     // Proven host layout rules are preserved.
     expect(css).toContain('html[data-dsw-has-bg][data-windows-titlebar] [class*="_frame"]')
+    expect(css).not.toContain('[class*="_frame"]:before')
     expect(css).toContain('[data-sidebar-right-panel="fullscreen"][data-sidebar-right-open]')
     expect(css).toContain('[class*="_centerCol"]')
     expect(css).toContain('[class*="_leadingSeat"]')
@@ -269,7 +311,8 @@ describe('ThemeApplier', () => {
     expect(css).not.toContain('[class*="menu" i]')
     expect(css).toContain('[data-tone=\'solid\']')
     expect(css).toContain('--lc-canvas')
-    expect(css).toContain('body[data-dsw-sliding] *')
+    expect(css).toContain('body[data-dsw-sliding] :is(')
+    expect(css).not.toContain('body:has(input[type="range"]:active)')
     expect(css).toMatch(/@media \(max-width: 760px\)/)
     expect(css).toContain('html[data-dsw-narrow-degrade] {\n    --dsw-theme-narrow-offset-x: 0%;')
   })
@@ -312,12 +355,13 @@ describe('ThemeApplier', () => {
     expect(style.getPropertyValue('--dsw-theme-offset-y')).toBe('-8%')
     expect(style.getPropertyValue('--dsw-theme-bg-opacity')).toBe('0.6')
     expect(style.getPropertyValue('--dsw-theme-bg-blur')).toBe('10px')
+    expect(style.getPropertyValue('--dsw-theme-bg-filter')).toBe('blur(10px)')
     expect(style.getPropertyValue('--dsw-theme-media-inset')).toBe('-48px')
     expect(style.getPropertyValue('--dsw-theme-media-grow')).toBe('96px')
 
     const css = document.getElementById(STYLE_ID)?.textContent ?? ''
     expect(css).toContain('inset: var(--dsw-theme-media-inset, 0px);')
-    expect(css).toContain('filter: blur(var(--dsw-theme-bg-blur, 0px));')
+    expect(css).toContain('filter: var(--dsw-theme-bg-filter, none);')
     expect(css).toContain('calc(var(--dsw-theme-narrow-offset-x, var(--dsw-theme-offset-x, 0%)))')
     expect(css).toContain('calc(var(--dsw-theme-narrow-offset-y, var(--dsw-theme-offset-y, 0%)))')
     expect(css).toContain('scale(var(--dsw-theme-scale, 1))')
@@ -325,6 +369,7 @@ describe('ThemeApplier', () => {
     // Zero blur: no inset expansion, so un-blurred media fills the viewport exactly.
     applier.apply(makeSnapshot({ visuals: { backgroundBlur: 0 } }))
     expect(style.getPropertyValue('--dsw-theme-bg-blur')).toBe('0px')
+    expect(style.getPropertyValue('--dsw-theme-bg-filter')).toBe('none')
     expect(style.getPropertyValue('--dsw-theme-media-inset')).toBe('0px')
     expect(style.getPropertyValue('--dsw-theme-media-grow')).toBe('0px')
   })
@@ -345,6 +390,344 @@ describe('ThemeApplier', () => {
     const css = document.getElementById(STYLE_ID)?.textContent ?? ''
     expect(css).toContain('background: var(--dsw-theme-scrim-light, none);')
     expect(css).toContain('background: var(--dsw-theme-scrim-dark, none);')
+  })
+
+  it('projects layout-aware per-region scrim blocks in region mode and clears them when inactive', () => {
+    const { applier } = mount()
+    const host = document.createElement('div')
+    host.id = 'root'
+    const scroller = document.createElement('div')
+    scroller.style.overflowY = 'auto'
+    // A nested tool-step process group also carries data-chat-flow in DSH and must be ignored.
+    const nestedStepGroup = document.createElement('div')
+    nestedStepGroup.setAttribute('data-chat-flow', '')
+    nestedStepGroup.setAttribute('data-step-process-content', 'true')
+    const chat = document.createElement('div')
+    chat.setAttribute('data-chat-flow', '')
+    scroller.append(nestedStepGroup, chat)
+    const sidebar = document.createElement('aside')
+    sidebar.className = '_sidebarCol_abc'
+    const rightbar = document.createElement('aside')
+    rightbar.setAttribute('data-sidebar-right-panel', 'push')
+    rightbar.setAttribute('data-sidebar-right-open', '')
+    const composer = document.createElement('div')
+    composer.setAttribute('data-composer-card', '')
+    const header = document.createElement('header')
+    header.setAttribute('data-window-drag', '')
+    host.append(sidebar, rightbar, header, scroller, composer)
+    document.body.append(host)
+
+    const rectOf = (left: number, top: number, width: number, height: number): DOMRect =>
+      ({
+        left,
+        top,
+        width,
+        height,
+        right: left + width,
+        bottom: top + height,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect
+
+    scroller.getBoundingClientRect = () => rectOf(240, 60, 760, 560)
+    nestedStepGroup.getBoundingClientRect = () => rectOf(320, 120, 400, 80)
+    chat.getBoundingClientRect = () => rectOf(300, -400, 640, 2000)
+    sidebar.getBoundingClientRect = () => rectOf(0, 0, 220, 768)
+    rightbar.getBoundingClientRect = () => rectOf(700, 0, 324, 768)
+    composer.getBoundingClientRect = () => rectOf(300, 640, 640, 100)
+    header.getBoundingClientRect = () => rectOf(240, 0, 760, 48)
+
+    try {
+      applier.apply(makeSnapshot({
+        media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+        performance: { reducedEffects: false },
+        visuals: {
+          scrimMode: 'region',
+          scrim: 0.5,
+          scrimChat: 0.7,
+          scrimSidebar: 0.4,
+          scrimRightbar: 0.65,
+          scrimComposer: 0,
+          scrimHeader: 0.3,
+        },
+      }))
+
+      const rootStyle = document.documentElement.style
+      // Gradient scrim is suppressed while region mode owns the scrim layer.
+      expect(rootStyle.getPropertyValue('--dsw-theme-scrim-light')).toBe('none')
+      expect(rootStyle.getPropertyValue('--dsw-theme-scrim-dark')).toBe('none')
+      const css = document.getElementById(STYLE_ID)?.textContent ?? ''
+      expect(css).not.toContain('--dsw-theme-scrim-block-feather')
+      expect(css).not.toContain('--dsw-theme-scrim-block-spread')
+
+      const layer = document.getElementById(BG_LAYER_ID)!
+      const block = (region: string): HTMLDivElement =>
+        layer.querySelector<HTMLDivElement>(`.dct-bg-scrim-block[data-dct-scrim-region="${region}"]`)!
+
+      // Chat block spans the full vertical scroll viewport so it tiles seamlessly against sidebar/header/rightbar.
+      expect(block('chat').style.display).toBe('block')
+      expect(block('chat').style.left).toBe('240px')
+      expect(block('chat').style.top).toBe('60px')
+      expect(block('chat').style.width).toBe('760px')
+      expect(block('chat').style.height).toBe('560px')
+      expect(block('chat').style.getPropertyValue('--dct-scrim-block-alpha')).toBe('0.7')
+
+      // Sidebar uses exact bounds without expanding into adjacent regions.
+      expect(block('sidebar').style.display).toBe('block')
+      expect(block('sidebar').style.left).toBe('0px')
+      expect(block('sidebar').style.top).toBe('0px')
+      expect(block('sidebar').style.width).toBe('220px')
+      expect(block('sidebar').style.height).toBe('768px')
+      expect(block('sidebar').style.getPropertyValue('--dct-scrim-block-alpha')).toBe('0.4')
+
+      // Right sidebar projects its own independent block when open.
+      expect(block('rightbar').style.display).toBe('block')
+      expect(block('rightbar').style.getPropertyValue('--dct-scrim-block-alpha')).toBe('0.65')
+
+      // Composer alpha 0 stays hidden; header alpha 0.3 is visible.
+      expect(block('composer').style.display).toBe('none')
+      expect(block('header').style.display).toBe('block')
+      expect(block('header').style.left).toBe('240px')
+      expect(block('header').style.top).toBe('0px')
+      expect(block('header').style.width).toBe('760px')
+      expect(block('header').style.height).toBe('48px')
+      expect(block('header').style.getPropertyValue('--dct-scrim-block-alpha')).toBe('0.3')
+      expect(block('titlebar').style.display).toBe('none')
+
+      // On Windows desktop (`html[data-windows-titlebar]`), the companion titlebar block covers the top caption strip.
+      document.documentElement.setAttribute('data-windows-titlebar', '')
+      document.documentElement.style.setProperty('--dsh-windows-titlebar-height', '36px')
+      try {
+        applier.apply(makeSnapshot({
+          media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+          visuals: { scrimMode: 'region', scrimHeader: 0.45 },
+        }))
+        expect(block('titlebar').style.display).toBe('block')
+        expect(block('titlebar').style.left).toBe('0px')
+        expect(block('titlebar').style.top).toBe('0px')
+        expect(block('titlebar').style.height).toBe('36px')
+        expect(block('titlebar').style.getPropertyValue('--dct-scrim-block-alpha')).toBe('0.45')
+
+        // Fullscreen hides the Windows caption strip and retracts the titlebar block.
+        document.documentElement.setAttribute('data-fullscreen', '')
+        applier.apply(makeSnapshot({
+          media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+          visuals: { scrimMode: 'region', scrimHeader: 0.45 },
+        }))
+        expect(block('titlebar').style.display).toBe('none')
+      } finally {
+        document.documentElement.removeAttribute('data-windows-titlebar')
+        document.documentElement.removeAttribute('data-fullscreen')
+        document.documentElement.style.removeProperty('--dsh-windows-titlebar-height')
+      }
+
+      // When a global panel (Theme Studio / Plugins / Skills) is opened from the left rail,
+      // the dedicated `panel` region ([data-global-panel]) dims it independently of `chat`.
+      scroller.remove()
+      const mainPanel = document.createElement('div')
+      mainPanel.setAttribute('data-global-panel', '')
+      mainPanel.getBoundingClientRect = () => rectOf(240, 0, 760, 768)
+      host.append(mainPanel)
+      applier.apply(makeSnapshot({
+        media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+        visuals: { scrimMode: 'region', scrimChat: 0.7, scrimPanel: 0.55 },
+      }))
+      expect(block('chat').style.display).toBe('none')
+      expect(block('panel').style.display).toBe('block')
+      expect(block('panel').style.getPropertyValue('--dct-scrim-block-alpha')).toBe('0.55')
+
+      // Switching back to gradient mode hides all blocks and restores gradient scrim.
+      applier.apply(makeSnapshot({
+        media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+        visuals: { scrimMode: 'gradient', scrim: 0.4, scrimDirection: 'left' },
+      }))
+      for (const region of SCRIM_REGIONS) {
+        expect(block(region).style.display).toBe('none')
+      }
+      expect(rootStyle.getPropertyValue('--dsw-theme-scrim-light')).toBe(buildScrimGradient('left', 0.4, false))
+    } finally {
+      host.remove()
+    }
+  })
+
+  it('snaps hairline seams between chat, header, sidebar, and rightbar to exact shared edges', () => {
+    const { applier } = mount()
+    const host = document.createElement('div')
+    const sidebar = document.createElement('aside')
+    sidebar.className = '_sidebarCol_abc'
+    const centerCol = document.createElement('div')
+    centerCol.className = '_centerCol_abc'
+    const header = document.createElement('header')
+    header.setAttribute('data-window-drag', '')
+    const scroller = document.createElement('div')
+    scroller.style.overflowY = 'auto'
+    const chat = document.createElement('div')
+    chat.setAttribute('data-chat-flow', '')
+    scroller.append(chat)
+    centerCol.append(header, scroller)
+    const rightbar = document.createElement('aside')
+    rightbar.setAttribute('data-sidebar-right-panel', 'push')
+    rightbar.setAttribute('data-sidebar-right-open', '')
+    host.append(sidebar, centerCol, rightbar)
+    document.body.append(host)
+
+    const rectOf = (left: number, top: number, width: number, height: number): DOMRect =>
+      ({
+        left,
+        top,
+        width,
+        height,
+        right: left + width,
+        bottom: top + height,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect
+
+    // Simulate 3px hairline cracks between sidebar/centerCol, header/scroller, and centerCol/rightbar.
+    sidebar.getBoundingClientRect = () => rectOf(0, 0, 220, 768)
+    centerCol.getBoundingClientRect = () => rectOf(222, 0, 475, 768)
+    header.getBoundingClientRect = () => rectOf(222, 0, 475, 48)
+    scroller.getBoundingClientRect = () => rectOf(224, 50, 470, 715)
+    chat.getBoundingClientRect = () => rectOf(260, 50, 400, 700)
+    rightbar.getBoundingClientRect = () => rectOf(700, 0, 324, 768)
+
+    try {
+      applier.apply(makeSnapshot({
+        media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+        visuals: {
+          scrimMode: 'region',
+          scrimChat: 0.6,
+          scrimSidebar: 0.45,
+          scrimHeader: 0.45,
+          scrimRightbar: 0.6,
+        },
+      }))
+
+      const layer = document.getElementById(BG_LAYER_ID)!
+      const block = (region: string): HTMLDivElement =>
+        layer.querySelector<HTMLDivElement>(`.dct-bg-scrim-block[data-dct-scrim-region="${region}"]`)!
+
+      // Header and chat snap flush to sidebar right (220px) and rightbar left (700px), with zero seam.
+      expect(block('header').style.left).toBe('220px')
+      expect(block('header').style.width).toBe('480px')
+      expect(block('chat').style.left).toBe('220px')
+      expect(block('chat').style.top).toBe('48px')
+      expect(block('chat').style.width).toBe('480px')
+      expect(block('chat').style.height).toBe('720px')
+    } finally {
+      host.remove()
+    }
+  })
+
+  it('projects independent chat & rightbar backdrop (Plan A) alongside scrims and cleans up on dispose', () => {
+    const { applier } = mount()
+    const root = document.documentElement
+    const css = document.getElementById(STYLE_ID)?.textContent ?? ''
+
+    expect(css).toContain('html[data-dsw-has-bg][data-dsw-chat-backdrop] #root [data-chat-flow]:not([data-step-process-content])::before')
+    expect(css).toContain('html[data-dsw-has-bg][data-dsw-chat-backdrop] #root [data-sidebar-right-panel][data-sidebar-right-open]::before')
+    expect(css).toContain('isolation: isolate;')
+    expect(css).toContain('[data-text-interaction-surface]')
+    expect(css).not.toContain('data-dsw-text-shadow')
+
+    // Without media, Plan A stays dormant even when chatBackdropAlpha > 0.
+    applier.apply(makeSnapshot({
+      visuals: { chatBackdropAlpha: 0.65 },
+    }))
+    expect(root.hasAttribute('data-dsw-chat-backdrop')).toBe(false)
+
+    // With bright wallpaper: Plan A and directional scrim coexist simultaneously.
+    applier.apply(makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE, isDark: false },
+      visuals: {
+        scrimMode: 'gradient',
+        scrim: 0.25,
+        scrimDirection: 'vignette',
+        chatBackdropAlpha: 0.65,
+      },
+    }))
+    expect(root.hasAttribute('data-dsw-chat-backdrop')).toBe(true)
+    expect(root.style.getPropertyValue('--dsw-theme-scrim-light')).toBe(buildScrimGradient('vignette', 0.25, false))
+    expect(root.style.getPropertyValue('--dsw-theme-chat-backdrop-light')).toBe('rgba(255, 255, 255, 0.65)')
+    expect(root.style.getPropertyValue('--dsw-theme-chat-backdrop-dark')).toBe('rgba(21, 21, 23, 0.65)')
+
+    // Dark wallpaper flips light-mode chat backdrop to dark base.
+    applier.apply(makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE, isDark: true },
+      visuals: { chatBackdropAlpha: 0.5 },
+    }))
+    expect(root.style.getPropertyValue('--dsw-theme-chat-backdrop-light')).toBe('rgba(21, 21, 23, 0.5)')
+
+    // Resetting to undefined retracts the gate and variables.
+    applier.apply(undefined)
+    expect(root.hasAttribute('data-dsw-chat-backdrop')).toBe(false)
+    expect(root.style.getPropertyValue('--dsw-theme-chat-backdrop-light')).toBe('')
+  })
+
+  it('projects chat column alignment and custom max-width (even without media) and cleans up on reset', () => {
+    const { applier, overrideTokens } = mount()
+    const root = document.documentElement
+    const css = document.getElementById(STYLE_ID)?.textContent ?? ''
+
+    expect(css).toContain('html[data-dsw-chat-width] #root [class*="_body"]:not([class*="_embeddedBody"])')
+    expect(css).toContain('html[data-dsw-chat-align="left"] #root [data-chat-flow]:not([data-step-process-content])')
+    expect(css).toContain('html[data-dsw-chat-align="left"] #root div:has(> [data-composer-card])')
+    expect(css).toContain('html[data-dsw-chat-align="left"] #root [data-queue-dock]')
+    expect(css).toContain('html[data-dsw-chat-align="left"] #root [data-testid="todo-panel"]')
+    expect(css).toContain('html[data-dsw-chat-align="right"] #root [data-chat-flow]:not([data-step-process-content])')
+    expect(css).toContain('html[data-dsw-chat-align="wide"] #root [data-chat-flow]:not([data-step-process-content])')
+    expect(css).toContain('html[data-dsw-chat-align] #root [class*="_widthHandle"]')
+
+    // Default centered + auto width leaves both attributes absent.
+    applier.apply(makeSnapshot({ visuals: { chatAlign: 'center', chatMaxWidth: 0 } }))
+    expect(root.hasAttribute('data-dsw-chat-align')).toBe(false)
+    expect(root.hasAttribute('data-dsw-chat-width')).toBe(false)
+    expect(root.style.getPropertyValue('--dsw-theme-chat-width-ratio')).toBe('')
+    const tokenCallsAfterInitial = overrideTokens.mock.calls.length
+
+    // Left align + 60% custom width ratio applies even without wallpaper media and does not rebuild host tokens.
+    applier.apply(makeSnapshot({ visuals: { chatAlign: 'left', chatMaxWidth: 60 } }))
+    expect(root.getAttribute('data-dsw-chat-align')).toBe('left')
+    expect(root.hasAttribute('data-dsw-chat-width')).toBe(true)
+    expect(root.style.getPropertyValue('--dsw-theme-chat-width-ratio')).toBe('0.6')
+    expect(overrideTokens).toHaveBeenCalledTimes(tokenCallsAfterInitial)
+
+    // Wide mode clears custom width gate so the column spans full available width.
+    applier.apply(makeSnapshot({ visuals: { chatAlign: 'wide', chatMaxWidth: 60 } }))
+    expect(root.getAttribute('data-dsw-chat-align')).toBe('wide')
+    expect(root.hasAttribute('data-dsw-chat-width')).toBe(false)
+    expect(root.style.getPropertyValue('--dsw-theme-chat-width-ratio')).toBe('')
+
+    // Reset retracts layout attributes and CSS variable.
+    applier.apply(undefined)
+    expect(root.hasAttribute('data-dsw-chat-align')).toBe(false)
+    expect(root.hasAttribute('data-dsw-chat-width')).toBe(false)
+    expect(root.style.getPropertyValue('--dsw-theme-chat-width-ratio')).toBe('')
+  })
+
+  it('skips redundant ctx.theme.overrideTokens() rebuilds when non-token visuals change', () => {
+    const { applier, overrideTokens } = mount()
+    applier.apply(makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+      visuals: { scrim: 0.2, chatBackdropAlpha: 0.5 },
+    }))
+    expect(overrideTokens).toHaveBeenCalledTimes(1)
+
+    // Dragging scrim, scrimPanel, chatBackdropAlpha, backgroundOpacity, or scale does not touch host tokens.
+    applier.apply(makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+      visuals: { scrim: 0.8, scrimPanel: 0.9, chatBackdropAlpha: 0.8, backgroundOpacity: 0.5, scale: 1.4 },
+    }))
+    expect(overrideTokens).toHaveBeenCalledTimes(1)
+
+    // Changing surfaceAlpha alters host tokens and re-publishes once.
+    applier.apply(makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+      visuals: { surfaceAlpha: 0.4, scrim: 0.8, chatBackdropAlpha: 0.8 },
+    }))
+    expect(overrideTokens).toHaveBeenCalledTimes(2)
   })
 
   it('gates data-dsw-has-bg, narrow degrade, translucency and source-driven ink attributes', () => {
@@ -402,11 +785,42 @@ describe('ThemeApplier', () => {
     expect(style.getPropertyValue('--dsw-theme-modal-l2-light')).toMatch(/^rgba\(\d+, \d+, \d+, 0\.5\)$/)
     expect(style.getPropertyValue('--dsw-theme-popover-l2-light')).toMatch(/^rgba\(\d+, \d+, \d+, 0\.7\)$/)
     // glassBlur 0 disables every filter variable.
+    expect(root.hasAttribute('data-dsw-glass-blur')).toBe(true)
     applier.apply(makeSnapshot({ visuals: { glassBlur: 0 } }))
+    expect(root.hasAttribute('data-dsw-glass-blur')).toBe(false)
     expect(root.style.getPropertyValue('--dsw-theme-glass-filter')).toBe('none')
     expect(root.style.getPropertyValue('--dsw-theme-glass-filter-narrow')).toBe('none')
-    expect(body.style.getPropertyValue('--dsw-mask-blur')).toBe('blur(0px)')
+    expect(body.style.getPropertyValue('--dsw-mask-blur')).toBe('none')
     expect(body.style.getPropertyValue('--dsw-menu-backdrop-filter')).toBe('none')
+  })
+
+  it('ignores non-layout transitionend events during region scrim tracking', () => {
+    const { applier } = mount()
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1)
+    try {
+      applier.apply(makeSnapshot({
+        media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+        visuals: { scrimMode: 'region', scrimChat: 0.6 },
+      }))
+      rafSpy.mockClear()
+
+      // Color/opacity hover transitions must not schedule a scrim layout reflow.
+      const colorEvent = new Event('transitionend', { bubbles: true }) as TransitionEvent
+      Object.defineProperty(colorEvent, 'propertyName', { value: 'color' })
+      document.body.dispatchEvent(colorEvent)
+      const opacityEvent = new Event('transitionend', { bubbles: true }) as TransitionEvent
+      Object.defineProperty(opacityEvent, 'propertyName', { value: 'opacity' })
+      document.body.dispatchEvent(opacityEvent)
+      expect(rafSpy).not.toHaveBeenCalled()
+
+      // Layout property transitions (e.g. sidebar width) do schedule a refresh.
+      const widthEvent = new Event('transitionend', { bubbles: true }) as TransitionEvent
+      Object.defineProperty(widthEvent, 'propertyName', { value: 'width' })
+      document.body.dispatchEvent(widthEvent)
+      expect(rafSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      rafSpy.mockRestore()
+    }
   })
 
   it('caps the narrow-screen glass blur while keeping the wide filter intact', () => {

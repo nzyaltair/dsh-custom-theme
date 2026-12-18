@@ -4,8 +4,10 @@ import {
   BUILTIN_WALLPAPER_KEYS,
   BUILTIN_WALLPAPER_PROFILE_IDS,
   CODE_ALPHA_FLOOR_VALUE,
+  DEFAULT_CHAT_BACKDROP_ALPHA,
   DEFAULT_MODE_PALETTE,
   DEFAULT_SCRIM_RANGE,
+  DEFAULT_SCRIM_REGION_ALPHA,
   DEFAULT_VISUAL_SETTINGS,
   DEFAULT_WALLPAPER_BLOB_KEY,
   DEFAULT_WALLPAPER_MEDIA,
@@ -13,6 +15,8 @@ import {
   DEFAULT_WALLPAPER_PROFILE_ID,
   DEFAULT_WORKSPACE_STATE,
   EMPTY_MEDIA,
+  SCRIM_RANGE_MAX,
+  SCRIM_RANGE_MIN,
   STOCK_VISUAL_SETTINGS,
   clearModeRoleOverride,
   clearScalarOverride,
@@ -218,23 +222,139 @@ describe('theme-schema', () => {
   })
 
   it('ships curated initial global defaults distinct from neutral stock settings', () => {
-    expect(DEFAULT_VISUAL_SETTINGS.scrim).toBe(0.75)
+    expect(DEFAULT_VISUAL_SETTINGS.scrim).toBe(0.72)
+    expect(DEFAULT_VISUAL_SETTINGS.scrimMode).toBe('gradient')
     expect(DEFAULT_VISUAL_SETTINGS.scrimDirection).toBe('uniform')
     expect(DEFAULT_VISUAL_SETTINGS.scrimRange).toBe(DEFAULT_SCRIM_RANGE)
-    expect(DEFAULT_VISUAL_SETTINGS.surfaceAlpha).toBe(0.75)
-    expect(DEFAULT_VISUAL_SETTINGS.sidebarAlpha).toBe(0.25)
+    expect(DEFAULT_VISUAL_SETTINGS.scrimChat).toBe(DEFAULT_SCRIM_REGION_ALPHA)
+    expect(DEFAULT_VISUAL_SETTINGS.scrimPanel).toBe(DEFAULT_SCRIM_REGION_ALPHA)
+    expect(DEFAULT_VISUAL_SETTINGS.scrimSidebar).toBe(0.45)
+    expect(DEFAULT_VISUAL_SETTINGS.scrimRightbar).toBe(DEFAULT_SCRIM_REGION_ALPHA)
+    expect(DEFAULT_VISUAL_SETTINGS.scrimComposer).toBe(DEFAULT_SCRIM_REGION_ALPHA)
+    expect(DEFAULT_VISUAL_SETTINGS.scrimHeader).toBe(0.45)
+    expect(DEFAULT_VISUAL_SETTINGS.chatBackdropAlpha).toBe(DEFAULT_CHAT_BACKDROP_ALPHA)
+    expect(DEFAULT_VISUAL_SETTINGS.chatAlign).toBe('left')
+    expect(DEFAULT_VISUAL_SETTINGS.chatMaxWidth).toBe(80)
+    expect(DEFAULT_VISUAL_SETTINGS.surfaceAlpha).toBe(0.5)
+    expect(DEFAULT_VISUAL_SETTINGS.sidebarAlpha).toBe(0.38)
+    expect(DEFAULT_VISUAL_SETTINGS.modalAlpha).toBe(0.75)
+    expect(DEFAULT_VISUAL_SETTINGS.emphasisAlpha).toBe(0.2)
     expect(DEFAULT_VISUAL_SETTINGS.colorSchemeBinding).toBe('dark')
-    expect(DEFAULT_VISUAL_SETTINGS.light.preset).toBe('wisteria')
-    expect(DEFAULT_VISUAL_SETTINGS.light.accent).toBe('#6d28d9')
-    expect(DEFAULT_VISUAL_SETTINGS.dark.preset).toBe('aurora')
-    expect(DEFAULT_VISUAL_SETTINGS.dark.accent).toBe('#2dd4bf')
+    expect(DEFAULT_VISUAL_SETTINGS.light.preset).toBe('default')
+    expect(DEFAULT_VISUAL_SETTINGS.light.accent).toBe('')
+    expect(DEFAULT_VISUAL_SETTINGS.dark.preset).toBe('default')
+    expect(DEFAULT_VISUAL_SETTINGS.dark.text).toBe('')
 
     expect(STOCK_VISUAL_SETTINGS.scrim).toBe(0)
+    expect(STOCK_VISUAL_SETTINGS.scrimMode).toBe('gradient')
+    expect(STOCK_VISUAL_SETTINGS.chatBackdropAlpha).toBe(0)
+    expect(STOCK_VISUAL_SETTINGS.chatAlign).toBe('center')
+    expect(STOCK_VISUAL_SETTINGS.chatMaxWidth).toBe(0)
     expect(STOCK_VISUAL_SETTINGS.surfaceAlpha).toBe(1)
     expect(STOCK_VISUAL_SETTINGS.sidebarAlpha).toBe(1)
     expect(STOCK_VISUAL_SETTINGS.colorSchemeBinding).toBe('auto')
     expect(STOCK_VISUAL_SETTINGS.light).toEqual(DEFAULT_MODE_PALETTE)
     expect(STOCK_VISUAL_SETTINGS.dark).toEqual(DEFAULT_MODE_PALETTE)
+  })
+
+  it('sanitizes coexisting readability modes, clamps alphas, and avoids double-darkening legacy v1 scrim configs', () => {
+    // Legacy v1 saved workspace with scrim > 0 and no chatBackdropAlpha/textShadow keeps those new layers at 0.
+    const legacy = sanitizeWorkspaceState({
+      globalDefaults: { scrim: 0.75, scrimDirection: 'left', scrimRange: 0.8 },
+      profiles: [
+        {
+          id: 'p-region',
+          overrides: {
+            scrimMode: 'region',
+            scrimChat: 1.4,
+            scrimPanel: 0.8,
+            scrimSidebar: -0.2,
+            scrimComposer: 0.45,
+            scrimHeader: 0.25,
+            chatBackdropAlpha: 0.5,
+          },
+        },
+        {
+          id: 'p-alias',
+          overrides: { scrimMode: 'custom', scrimPanel: 5, chatBackdropAlpha: -1 },
+        },
+      ],
+    })
+    expect(legacy.globalDefaults.scrimMode).toBe('gradient')
+    expect(legacy.globalDefaults.scrim).toBe(0.75)
+    expect(legacy.globalDefaults.scrimDirection).toBe('left')
+    expect(legacy.globalDefaults.scrimRange).toBe(0.8)
+    expect(legacy.globalDefaults.chatBackdropAlpha).toBe(0)
+
+    expect(legacy.profiles[0]!.overrides.scrimMode).toBe('region')
+    expect(legacy.profiles[0]!.overrides.scrimChat).toBe(1)
+    expect(legacy.profiles[0]!.overrides.scrimPanel).toBe(0.8)
+    expect(legacy.profiles[0]!.overrides.scrimSidebar).toBe(0)
+    expect(legacy.profiles[0]!.overrides.scrimComposer).toBe(0.45)
+    expect(legacy.profiles[0]!.overrides.scrimHeader).toBe(0.25)
+    expect(legacy.profiles[0]!.overrides.chatBackdropAlpha).toBe(0.5)
+    expect(legacy.profiles[1]!.overrides.scrimMode).toBe('region')
+    expect(legacy.profiles[1]!.overrides.scrimPanel).toBe(1)
+    expect(legacy.profiles[1]!.overrides.chatBackdropAlpha).toBe(0)
+
+    // Explicit coexistence: scrim > 0 combined with explicit chatBackdropAlpha preserves both.
+    const combined = sanitizeWorkspaceState({
+      globalDefaults: { scrim: 0.3, chatBackdropAlpha: 0.65, scrimMode: 'full' },
+    })
+    expect(combined.globalDefaults.scrimMode).toBe('gradient')
+    expect(combined.globalDefaults.scrim).toBe(0.3)
+    expect(combined.globalDefaults.chatBackdropAlpha).toBe(0.65)
+
+    // Merge, promote, and JSON round-trip retain all readability fields.
+    const merged = mergeVisualSettings(combined.globalDefaults, legacy.profiles[0]!.overrides)
+    expect(merged.scrimMode).toBe('region')
+    expect(merged.scrimChat).toBe(1)
+    expect(merged.scrimPanel).toBe(0.8)
+    expect(merged.chatBackdropAlpha).toBe(0.5)
+    const exported = parseWorkspaceBundle(exportWorkspaceBundle(legacy))
+    expect(exported.profiles[0]!.overrides.scrimMode).toBe('region')
+    expect(exported.profiles[0]!.overrides.scrimPanel).toBe(0.8)
+    expect(exported.profiles[0]!.overrides.chatBackdropAlpha).toBe(0.5)
+
+    // Chat alignment & max-width sanitization, clamping, override merging, and bundle round-trip.
+    const aligned = sanitizeWorkspaceState({
+      globalDefaults: { chatAlign: 'left', chatMaxWidth: 10 },
+      profiles: [
+        { id: 'p-right', overrides: { chatAlign: 'right', chatMaxWidth: 160 } },
+        { id: 'p-auto', overrides: { chatAlign: 'invalid-align', chatMaxWidth: -50 } },
+      ],
+    })
+    expect(aligned.globalDefaults.chatAlign).toBe('left')
+    expect(aligned.globalDefaults.chatMaxWidth).toBe(35)
+    expect(aligned.profiles[0]!.overrides.chatAlign).toBe('right')
+    expect(aligned.profiles[0]!.overrides.chatMaxWidth).toBe(100)
+    expect(aligned.profiles[1]!.overrides.chatAlign).toBeUndefined()
+    expect(aligned.profiles[1]!.overrides.chatMaxWidth).toBe(0)
+    const mergedAlign = mergeVisualSettings(aligned.globalDefaults, aligned.profiles[0]!.overrides)
+    expect(mergedAlign.chatAlign).toBe('right')
+    expect(mergedAlign.chatMaxWidth).toBe(100)
+    const roundTripped = parseWorkspaceBundle(exportWorkspaceBundle(aligned))
+    expect(roundTripped.globalDefaults.chatAlign).toBe('left')
+    expect(roundTripped.globalDefaults.chatMaxWidth).toBe(35)
+    expect(roundTripped.profiles[0]!.overrides.chatAlign).toBe('right')
+    expect(roundTripped.profiles[0]!.overrides.chatMaxWidth).toBe(100)
+  })
+
+  it('allows scrimRange down to 0 and clamps it to 0–1 for defaults and overrides', () => {
+    expect(SCRIM_RANGE_MIN).toBe(0)
+    expect(SCRIM_RANGE_MAX).toBe(1)
+    const clean = sanitizeWorkspaceState({
+      globalDefaults: { scrimRange: -0.4 },
+      profiles: [
+        { id: 'p-zero', overrides: { scrimRange: 0, scrimDirection: 'left' } },
+        { id: 'p-negative', overrides: { scrimRange: -2 } },
+        { id: 'p-over', overrides: { scrimRange: 9 } },
+      ],
+    })
+    expect(clean.globalDefaults.scrimRange).toBe(0)
+    expect(clean.profiles[0]!.overrides.scrimRange).toBe(0)
+    expect(clean.profiles[1]!.overrides.scrimRange).toBe(0)
+    expect(clean.profiles[2]!.overrides.scrimRange).toBe(1)
   })
 
   it('creates a valid built-in default wallpaper profile with stable keys', () => {

@@ -8,8 +8,9 @@
  *  - drive `ThemeApplier` (token overrides + background layer) and
  *    `RotationScheduler` from one serialisable snapshot;
  *  - expose the complete action surface to `ThemeStudioPage`;
- *  - register ONLY the left-rail `sidebar.panellist` entry and the dedicated
- *    `main` page — nothing is ever written into `settings.general.item`.
+ *  - register the left-rail `sidebar.panellist` entry, dedicated `main` page,
+ *    floating `shell.overlay` Live Tuner, and conversation header utility
+ *    button — nothing is ever written into `settings.general.item`.
  */
 import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
 import {
@@ -63,6 +64,8 @@ import {
   type ThemeStudioActions,
   type ThemeStudioStoreActions,
 } from './store.ts'
+import { ThemeHeaderTunerButton } from './ThemeHeaderTunerButton.tsx'
+import { ThemeLiveTuner } from './ThemeLiveTuner.tsx'
 import { ThemeSidebarIcon } from './ThemeSidebarIcon.tsx'
 import { ThemeStudioPage } from './ThemeStudioPage.tsx'
 import { DARK_PRESETS, LIGHT_PRESETS } from './tokens.ts'
@@ -142,7 +145,11 @@ export function apply(ctx: ClientContext): void {
   let mediaError = false
   let statusMessage: string | null = null
   let importProgress: ThemeImportProgress | null = null
-  let bound: ThemeStudioStoreActions | undefined
+  let liveTunerOpen = false
+  const boundStores = new Set<ThemeStudioStoreActions>()
+  const liveTunerListeners = new Set<() => void>()
+  let persistTimer: ReturnType<typeof setTimeout> | null = null
+  let persistDirty = false
   let applier: ThemeApplier | null = null
   let scheduler: RotationScheduler | null = null
   let active = true
@@ -178,27 +185,78 @@ export function apply(ctx: ClientContext): void {
   }
 
   function syncStore(): void {
-    bound?.hydrate({
-      workspace: state,
-      editingTarget,
-      mediaError,
-      statusMessage,
-      importProgress,
-    })
+    for (const target of boundStores) {
+      target.hydrate({
+        workspace: state,
+        editingTarget,
+        mediaError,
+        statusMessage,
+        importProgress,
+        liveTunerOpen,
+      })
+    }
+  }
+
+  function setLiveTunerOpen(nextOpen: boolean): void {
+    if (liveTunerOpen === nextOpen) return
+    liveTunerOpen = nextOpen
+    for (const target of boundStores) target.setLiveTunerOpen(nextOpen)
+    for (const listener of liveTunerListeners) listener()
+  }
+
+  function openLiveTuner(returnToChat = false): void {
+    setLiveTunerOpen(true)
+    if (returnToChat) {
+      const rawCtx = ctx as {
+        get?: (name: string) => unknown
+        layout?: { selectPanel?: (id: string | null) => void }
+      }
+      const hostLayout =
+        (rawCtx.get?.('layout') as { selectPanel?: (id: string | null) => void } | undefined) ?? rawCtx.layout
+      hostLayout?.selectPanel?.(null)
+    }
+  }
+
+  function closeLiveTuner(): void {
+    setLiveTunerOpen(false)
+  }
+
+  function toggleLiveTuner(): void {
+    setLiveTunerOpen(!liveTunerOpen)
+  }
+
+  function subscribeLiveTunerOpen(listener: () => void): () => void {
+    liveTunerListeners.add(listener)
+    return () => {
+      liveTunerListeners.delete(listener)
+    }
+  }
+
+  function getLiveTunerOpen(): boolean {
+    return liveTunerOpen
   }
 
   function setStatusMessage(message: string | null): void {
     statusMessage = message
-    bound?.setStatusMessage(message)
+    for (const target of boundStores) target.setStatusMessage(message)
   }
 
   function setMediaError(failed: boolean): void {
     if (mediaError === failed) return
     mediaError = failed
-    bound?.setMediaError(failed)
+    for (const target of boundStores) target.setMediaError(failed)
+  }
+
+  function clearPendingPersist(): void {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer)
+      persistTimer = null
+    }
+    persistDirty = false
   }
 
   function persist(): void {
+    clearPendingPersist()
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state))
     } catch (error) {
@@ -207,24 +265,45 @@ export function apply(ctx: ClientContext): void {
     }
   }
 
+  function schedulePersist(): void {
+    persistDirty = true
+    if (persistTimer !== null) clearTimeout(persistTimer)
+    persistTimer = setTimeout(() => {
+      persistTimer = null
+      if (persistDirty) persist()
+    }, 250)
+  }
+
+  function flushPersist(): void {
+    if (persistDirty) persist()
+  }
+
   function applySnapshot(): void {
     applier?.apply(resolveActiveSnapshot(state))
   }
 
-  function commit(next: ThemeWorkspaceState = state): void {
+  function commit(
+    next: ThemeWorkspaceState = state,
+    options: { deferPersist?: boolean; syncScheduler?: boolean } = {},
+  ): void {
     state = next
-    persist()
+    if (options.deferPersist) schedulePersist()
+    else persist()
     applySnapshot()
-    scheduler?.sync(state)
+    if (options.syncScheduler !== false) scheduler?.sync(state)
     syncStore()
   }
 
-  function updateProfile(profileId: string, updater: (profile: ThemeProfile) => ThemeProfile): boolean {
+  function updateProfile(
+    profileId: string,
+    updater: (profile: ThemeProfile) => ThemeProfile,
+    options: { deferPersist?: boolean; syncScheduler?: boolean } = {},
+  ): boolean {
     const index = state.profiles.findIndex((profile) => profile.id === profileId)
     if (index < 0) return false
     const profiles = state.profiles.slice()
     profiles[index] = updater(profiles[index]!)
-    commit({ ...state, profiles })
+    commit({ ...state, profiles }, options)
     return true
   }
 
@@ -340,16 +419,20 @@ export function apply(ctx: ClientContext): void {
 
   function setGlobalScalar<K extends ScalarVisualKey>(key: K, value: VisualSettings[K]): void {
     const globalDefaults = sanitizeVisualSettings({ ...state.globalDefaults, [key]: value })
-    commit({ ...state, globalDefaults })
+    commit({ ...state, globalDefaults }, { deferPersist: true, syncScheduler: false })
     if ((key as ScalarVisualKey) === 'tilingMode') ensureBlurCachesForEffectiveMode()
   }
 
   function setProfileScalar<K extends ScalarVisualKey>(profileId: string, key: K, value: VisualSettings[K]): void {
-    const updated = updateProfile(profileId, (profile) => ({
-      ...profile,
-      updatedAt: Date.now(),
-      overrides: sanitizeVisualOverrides({ ...profile.overrides, [key]: value }),
-    }))
+    const updated = updateProfile(
+      profileId,
+      (profile) => ({
+        ...profile,
+        updatedAt: Date.now(),
+        overrides: sanitizeVisualOverrides({ ...profile.overrides, [key]: value }),
+      }),
+      { deferPersist: true, syncScheduler: false },
+    )
     if (updated && (key as ScalarVisualKey) === 'tilingMode') ensureBlurCacheIfEffective(profileId)
   }
 
@@ -369,20 +452,24 @@ export function apply(ctx: ClientContext): void {
       mode === 'light'
         ? { ...state.globalDefaults, light: palette }
         : { ...state.globalDefaults, dark: palette }
-    commit({ ...state, globalDefaults })
+    commit({ ...state, globalDefaults }, { deferPersist: true, syncScheduler: false })
   }
 
   function setProfileModeRole(profileId: string, mode: ThemeMode, role: ThemeColorRole, hex: string): void {
     const normalized = readHex(hex)
     if (normalized === undefined) return
-    updateProfile(profileId, (profile) => {
-      const nextMode = withPartialModeRole(profile.overrides[mode], role, normalized)
-      const overrides: VisualOverrides =
-        mode === 'light'
-          ? { ...profile.overrides, light: nextMode }
-          : { ...profile.overrides, dark: nextMode }
-      return { ...profile, updatedAt: Date.now(), overrides: sanitizeVisualOverrides(overrides) }
-    })
+    updateProfile(
+      profileId,
+      (profile) => {
+        const nextMode = withPartialModeRole(profile.overrides[mode], role, normalized)
+        const overrides: VisualOverrides =
+          mode === 'light'
+            ? { ...profile.overrides, light: nextMode }
+            : { ...profile.overrides, dark: nextMode }
+        return { ...profile, updatedAt: Date.now(), overrides: sanitizeVisualOverrides(overrides) }
+      },
+      { deferPersist: true, syncScheduler: false },
+    )
   }
 
   function resetProfileModeRole(profileId: string, mode: ThemeMode, role: ThemeColorRole): void {
@@ -489,7 +576,7 @@ export function apply(ctx: ClientContext): void {
       for (let index = 0; index < list.length; index += 1) {
         if (!active) return
         importProgress = { current: index + 1, total: list.length }
-        bound?.setImportProgress(importProgress)
+        for (const target of boundStores) target.setImportProgress(importProgress)
         try {
           const prepared = await importLocalMediaFile(list[index]!)
           if (!active) return
@@ -503,7 +590,7 @@ export function apply(ctx: ClientContext): void {
     } finally {
       importing = false
       importProgress = null
-      bound?.setImportProgress(null)
+      for (const target of boundStores) target.setImportProgress(null)
     }
     if (ok === 0) setStatusMessage(t('library.importNoneSucceeded'))
     else if (failed > 0) setStatusMessage(t('library.importPartial', { ok, total: list.length, failed }))
@@ -712,6 +799,7 @@ export function apply(ctx: ClientContext): void {
   }
 
   function resetWorkspace(): void {
+    clearPendingPersist()
     editingTarget = 'global'
     mediaError = false
     importProgress = null
@@ -772,10 +860,16 @@ export function apply(ctx: ClientContext): void {
 
   function handleKeyDown(event: KeyboardEvent): void {
     if (!event.altKey || !event.shiftKey || event.ctrlKey || event.metaKey) return
-    if (event.code !== 'KeyT' && event.key.toLowerCase() !== 't') return
     if (isEditableElement(document.activeElement)) return
-    event.preventDefault()
-    rotateNow('next')
+    if (event.code === 'KeyT' || event.key.toLowerCase() === 't') {
+      event.preventDefault()
+      rotateNow('next')
+      return
+    }
+    if (event.code === 'KeyE' || event.key.toLowerCase() === 'e') {
+      event.preventDefault()
+      toggleLiveTuner()
+    }
   }
 
   const pluginActions: ThemeStudioActions = {
@@ -812,6 +906,9 @@ export function apply(ctx: ClientContext): void {
     applyStockDefault,
     clearStatus,
     clearMediaError,
+    openLiveTuner,
+    closeLiveTuner,
+    toggleLiveTuner,
   }
 
   // ---------- Lifecycle: applier, scheduler, listeners ----------
@@ -828,11 +925,14 @@ export function apply(ctx: ClientContext): void {
     scheduler.sync(state)
     window.addEventListener('storage', handleStorage)
     window.addEventListener('keydown', handleKeyDown)
+    window.addEventListener('beforeunload', flushPersist)
     return () => {
       active = false
+      flushPersist()
       pendingBlur.clear()
       window.removeEventListener('storage', handleStorage)
       window.removeEventListener('keydown', handleKeyDown)
+      window.removeEventListener('beforeunload', flushPersist)
       scheduler?.dispose()
       scheduler = null
       applier?.dispose()
@@ -840,9 +940,14 @@ export function apply(ctx: ClientContext): void {
     }
   }, 'dsh-custom-theme: runtime')
 
-  // ---------- Slot registration: ONLY sidebar entry + dedicated main page ----------
+  // ---------- Slot registration: sidebar, main page, live tuner overlay & header button ----------
 
   ctx.effect(() => {
+    const bindStoreActions = (actions: ThemeStudioStoreActions): ThemeStudioActions => {
+      boundStores.add(actions)
+      syncStore()
+      return { ...pluginActions }
+    }
     const offSidebar = ctx.slots.inject('sidebar.panellist', () =>
       ctx.slots.register(
         {
@@ -861,19 +966,46 @@ export function apply(ctx: ClientContext): void {
           key: PANEL_ID,
           store,
           locale: LOCALE_NS,
-          inject: (actions: ThemeStudioStoreActions) => {
-            bound = actions
-            syncStore()
-            return { ...pluginActions }
-          },
+          inject: bindStoreActions,
         },
         ThemeStudioPage as never,
       ),
     )
+    const offOverlay = ctx.slots.inject('shell.overlay', () =>
+      ctx.slots.register(
+        {
+          name: 'shell.overlay',
+          id: PANEL_ID,
+          store,
+          locale: LOCALE_NS,
+          inject: bindStoreActions,
+        },
+        ThemeLiveTuner as never,
+      ),
+    )
+    const offHeaderButton = ctx.slots.inject('conversation.session.header.utilities', () =>
+      ctx.slots.register(
+        {
+          name: 'conversation.session.header.utilities',
+          id: PANEL_ID,
+          order: 20,
+          locale: LOCALE_NS,
+          inject: () => ({
+            toggleLiveTuner,
+            subscribeLiveTunerOpen,
+            getLiveTunerOpen,
+          }),
+        },
+        ThemeHeaderTunerButton as never,
+      ),
+    )
     return () => {
+      offHeaderButton()
+      offOverlay()
       offMain()
       offSidebar()
-      bound = undefined
+      boundStores.clear()
+      liveTunerListeners.clear()
     }
   }, 'dsh-custom-theme: slots')
 }

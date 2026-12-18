@@ -20,6 +20,10 @@ import {
 import {
   ANCHOR_POSITIONS,
   BACKGROUND_BLUR_MAX,
+  CHAT_ALIGNS,
+  CHAT_MAX_WIDTH_MAX,
+  CHAT_MAX_WIDTH_MIN,
+  CHAT_MAX_WIDTH_STEP,
   COLOR_SCHEME_BINDINGS,
   EMPHASIS_ALPHA_MAX,
   EMPHASIS_ALPHA_MIN,
@@ -31,6 +35,7 @@ import {
   SCALE_MAX,
   SCALE_MIN,
   SCRIM_DIRECTIONS,
+  SCRIM_MODES,
   SCRIM_RANGE_MAX,
   SCRIM_RANGE_MIN,
   THEME_COLOR_ROLES,
@@ -42,6 +47,7 @@ import {
   isScalarOverridden,
   mergeVisualSettings,
   type ColorSchemeBinding,
+  type ChatAlign,
   type MediaKind,
   type ModePalette,
   type ScrimDirection,
@@ -54,6 +60,7 @@ import {
 } from '../theme-schema.ts'
 import { DARK_PRESETS, LIGHT_PRESETS, type ThemePreset } from './tokens.ts'
 import { getBlob } from './media-db.ts'
+import { SCRIM_REGION_ROWS, STOCK_COLOR_SEEDS, cx, formatPercent, formatSignedPercent } from './ui-shared.ts'
 import { ACCEPTED_MEDIA_MIME } from './media-pipeline.ts'
 import type { ThemeStudioActions, ThemeStudioState } from './store.ts'
 import styles from './ThemeStudioPage.module.css'
@@ -109,8 +116,16 @@ type NumericScalarKey =
   | 'backgroundBlur'
   | 'scrim'
   | 'scrimRange'
+  | 'scrimChat'
+  | 'scrimPanel'
+  | 'scrimSidebar'
+  | 'scrimRightbar'
+  | 'scrimComposer'
+  | 'scrimHeader'
   | 'surfaceAlpha'
   | 'sidebarAlpha'
+  | 'chatBackdropAlpha'
+  | 'chatMaxWidth'
   | 'inputAlpha'
   | 'codeAlpha'
   | 'modalAlpha'
@@ -119,20 +134,6 @@ type NumericScalarKey =
   | 'emphasisAlpha'
 
 type FilterKind = 'all' | 'favorites' | 'rotation'
-
-/**
- * Approximate host stock colors used only as the initial value of native
- * `<input type="color">` controls when a role is left blank ("stock"). They are
- * never used for page chrome — every visual style reads `--dsw-alias-*` tokens.
- */
-const STOCK_COLOR_SEED: Record<ThemeColorRole, string> = {
-  accent: '#4d6bfe',
-  background: '#ffffff',
-  panel: '#f7f8fa',
-  input: '#ffffff',
-  text: '#1f2329',
-  border: '#e5e6eb',
-}
 
 const MEDIA_KIND_LABEL: Record<MediaKind, string> = {
   none: 'card.mediaNone',
@@ -172,21 +173,8 @@ const SCRIM_PREVIEW_CLASS: Record<ScrimDirection, string> = {
   vignette: styles.scrimPreview_vignette,
 }
 
-function cx(...parts: Array<string | false | null | undefined>): string {
-  return parts.filter(Boolean).join(' ')
-}
-
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
-}
-
-function formatPercent(value: number): string {
-  return `${Math.round(value * 100)}%`
-}
-
-function formatSignedPercent(value: number): string {
-  const rounded = Math.round(value)
-  return `${rounded > 0 ? '+' : ''}${rounded}%`
 }
 
 function isHttpUrl(value: string): boolean {
@@ -1041,7 +1029,17 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
   const editingProfileId = editingProfile?.id ?? null
   const reducedEffects = performance.reducedEffects
 
-  const tilingRow = (field: NumericScalarKey, label: string, hint: string, value: number, min: number, max: number, step: number, display: string) => (
+  const tilingRow = (
+    field: NumericScalarKey,
+    label: string,
+    hint: string,
+    value: number,
+    min: number,
+    max: number,
+    step: number,
+    display: string,
+    onChange?: (next: number) => void,
+  ) => (
     <SliderRow
       key={field}
       field={field}
@@ -1052,7 +1050,7 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
       max={max}
       step={step}
       display={display}
-      onChange={(next) => setNumber(field, next)}
+      onChange={onChange ?? ((next) => setNumber(field, next))}
       overridden={overridden(field)}
       onReset={() => resetScalar(field)}
       t={t}
@@ -1060,7 +1058,7 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
   )
 
   return (
-    <div className={styles.page}>
+    <div className={styles.page} data-dct-studio="">
       <div className={styles.shell}>
         <header className={styles.header}>
           <div className={styles.headerTop}>
@@ -1078,6 +1076,16 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
                 <span className={styles.activeDot} aria-hidden="true" />
                 {activeProfile !== null ? t('studio.activeProfile', { name: activeProfile.name }) : t('studio.activeNone')}
               </span>
+              <button
+                type="button"
+                className={cx(styles.button, styles.buttonActive)}
+                title={`${t('tuner.openHint')} (Alt+Shift+E)`}
+                data-testid="open-live-tuner"
+                onClick={() => props.openLiveTuner(true)}
+              >
+                <Icon name="sparkle" size={15} />
+                <span>{t('tuner.open')}</span>
+              </button>
               <button
                 type="button"
                 className={cx(styles.button, reducedEffects && styles.buttonActive)}
@@ -1746,6 +1754,44 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
               {tilingRow('scale', t('slider.scale'), t('slider.scaleHint'), visuals.scale, SCALE_MIN, SCALE_MAX, 0.01, formatPercent(visuals.scale))}
               {tilingRow('offsetX', t('slider.offsetX'), t('slider.offsetHint'), visuals.offsetX, OFFSET_MIN, OFFSET_MAX, 1, formatSignedPercent(visuals.offsetX))}
               {tilingRow('offsetY', t('slider.offsetY'), t('slider.offsetHint'), visuals.offsetY, OFFSET_MIN, OFFSET_MAX, 1, formatSignedPercent(visuals.offsetY))}
+
+              <Field
+                field="chatAlign"
+                label={t('chatAlign.label')}
+                hint={t('chatAlign.hint')}
+                overridden={overridden('chatAlign')}
+                onReset={() => resetScalar('chatAlign')}
+                t={t}
+              >
+                <div className={styles.segmented} role="group" aria-label={t('chatAlign.label')}>
+                  {CHAT_ALIGNS.map((align: ChatAlign) => (
+                    <button
+                      key={align}
+                      type="button"
+                      aria-pressed={visuals.chatAlign === align}
+                      className={cx(styles.segmentButton, visuals.chatAlign === align && styles.segmentButtonActive)}
+                      onClick={() => setScalar('chatAlign', align)}
+                    >
+                      {t(`chatAlign.${align}`)}
+                    </button>
+                  ))}
+                </div>
+              </Field>
+              {visuals.chatAlign === 'wide' ? (
+                <p className={styles.inlineNote}>{t('chatWidth.wideNote')}</p>
+              ) : (
+                tilingRow(
+                  'chatMaxWidth',
+                  t('slider.chatMaxWidth'),
+                  t('slider.chatMaxWidthHint'),
+                  visuals.chatMaxWidth > 0 ? visuals.chatMaxWidth : CHAT_MAX_WIDTH_MIN - CHAT_MAX_WIDTH_STEP,
+                  CHAT_MAX_WIDTH_MIN - CHAT_MAX_WIDTH_STEP,
+                  CHAT_MAX_WIDTH_MAX,
+                  CHAT_MAX_WIDTH_STEP,
+                  visuals.chatMaxWidth > 0 ? `${Math.round(visuals.chatMaxWidth)}%` : t('chatWidth.auto'),
+                  (next) => setNumber('chatMaxWidth', next < CHAT_MAX_WIDTH_MIN ? 0 : next),
+                )
+              )}
             </SectionCard>
 
             <SectionCard
@@ -1757,40 +1803,74 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
             >
               {tilingRow('backgroundOpacity', t('slider.backgroundOpacity'), t('slider.backgroundOpacityHint'), visuals.backgroundOpacity, 0, 1, 0.01, formatPercent(visuals.backgroundOpacity))}
               {tilingRow('backgroundBlur', t('slider.backgroundBlur'), t('slider.backgroundBlurHint'), visuals.backgroundBlur, 0, BACKGROUND_BLUR_MAX, 1, `${Math.round(visuals.backgroundBlur)}px`)}
-              {tilingRow('scrim', t('slider.scrim'), t('slider.scrimHint'), visuals.scrim, 0, 1, 0.01, formatPercent(visuals.scrim))}
               <Field
-                field="scrimDirection"
-                label={t('scrim.label')}
-                hint={t('scrim.hint')}
-                overridden={overridden('scrimDirection')}
-                onReset={() => resetScalar('scrimDirection')}
+                field="scrimMode"
+                label={t('scrim.mode.label')}
+                hint={t('scrim.mode.hint')}
+                overridden={overridden('scrimMode')}
+                onReset={() => resetScalar('scrimMode')}
                 t={t}
               >
-                <div className={styles.scrimGrid} role="group" aria-label={t('scrim.label')}>
-                  {SCRIM_DIRECTIONS.map((direction) => (
+                <div className={styles.segmented} role="group" aria-label={t('scrim.mode.label')}>
+                  {SCRIM_MODES.map((mode) => (
                     <button
-                      key={direction}
+                      key={mode}
                       type="button"
-                      aria-pressed={visuals.scrimDirection === direction}
-                      title={t(`scrim.${direction}`)}
-                      className={cx(styles.scrimButton, visuals.scrimDirection === direction && styles.scrimButtonActive)}
-                      onClick={() => setScalar('scrimDirection', direction)}
+                      aria-pressed={visuals.scrimMode === mode}
+                      className={cx(styles.segmentButton, visuals.scrimMode === mode && styles.segmentButtonActive)}
+                      onClick={() => setScalar('scrimMode', mode)}
                     >
-                      <span className={cx(styles.scrimPreview, SCRIM_PREVIEW_CLASS[direction])} aria-hidden="true" />
-                      <span className={styles.scrimName}>{t(`scrim.${direction}`)}</span>
+                      {t(`scrim.mode.${mode}`)}
                     </button>
                   ))}
                 </div>
               </Field>
-              {tilingRow(
-                'scrimRange',
-                t('slider.scrimRange'),
-                t('slider.scrimRangeHint'),
-                visuals.scrimRange,
-                SCRIM_RANGE_MIN,
-                SCRIM_RANGE_MAX,
-                0.01,
-                formatPercent(visuals.scrimRange),
+              {visuals.scrimMode === 'gradient' ? (
+                <>
+                  {tilingRow('scrim', t('slider.scrim'), t('slider.scrimHint'), visuals.scrim, 0, 1, 0.01, formatPercent(visuals.scrim))}
+                  <Field
+                    field="scrimDirection"
+                    label={t('scrim.label')}
+                    hint={t('scrim.hint')}
+                    overridden={overridden('scrimDirection')}
+                    onReset={() => resetScalar('scrimDirection')}
+                    t={t}
+                  >
+                    <div className={styles.scrimGrid} role="group" aria-label={t('scrim.label')}>
+                      {SCRIM_DIRECTIONS.map((direction) => (
+                        <button
+                          key={direction}
+                          type="button"
+                          aria-pressed={visuals.scrimDirection === direction}
+                          title={t(`scrim.${direction}`)}
+                          className={cx(styles.scrimButton, visuals.scrimDirection === direction && styles.scrimButtonActive)}
+                          onClick={() => setScalar('scrimDirection', direction)}
+                        >
+                          <span className={cx(styles.scrimPreview, SCRIM_PREVIEW_CLASS[direction])} aria-hidden="true" />
+                          <span className={styles.scrimName}>{t(`scrim.${direction}`)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </Field>
+                  {visuals.scrimDirection === 'uniform' ? (
+                    <p className={styles.inlineNote}>{t('scrim.uniformRangeNote')}</p>
+                  ) : (
+                    tilingRow(
+                      'scrimRange',
+                      t('slider.scrimRange'),
+                      t('slider.scrimRangeHint'),
+                      visuals.scrimRange,
+                      SCRIM_RANGE_MIN,
+                      SCRIM_RANGE_MAX,
+                      0.01,
+                      formatPercent(visuals.scrimRange),
+                    )
+                  )}
+                </>
+              ) : (
+                SCRIM_REGION_ROWS.map(({ field, labelKey, hintKey }) =>
+                  tilingRow(field, t(labelKey), t(hintKey), visuals[field], 0, 1, 0.01, formatPercent(visuals[field])),
+                )
               )}
             </SectionCard>
 
@@ -1803,6 +1883,7 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
             >
               {tilingRow('surfaceAlpha', t('slider.surfaceAlpha'), t('slider.surfaceAlphaHint'), visuals.surfaceAlpha, 0, 1, 0.01, formatPercent(visuals.surfaceAlpha))}
               {tilingRow('sidebarAlpha', t('slider.sidebarAlpha'), t('slider.sidebarAlphaHint'), visuals.sidebarAlpha, 0, 1, 0.01, formatPercent(visuals.sidebarAlpha))}
+              {tilingRow('chatBackdropAlpha', t('slider.chatBackdropAlpha'), t('slider.chatBackdropAlphaHint'), visuals.chatBackdropAlpha, 0, 1, 0.01, formatPercent(visuals.chatBackdropAlpha))}
               {tilingRow('glassBlur', t('slider.glassBlur'), t('slider.glassBlurHint'), visuals.glassBlur, 0, GLASS_BLUR_MAX, 1, `${Math.round(visuals.glassBlur)}px`)}
               <Expander
                 field="fineAlpha"
@@ -1942,7 +2023,7 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
                           <input
                             type="color"
                             className={styles.colorInput}
-                            value={hexValue !== '' ? hexValue : STOCK_COLOR_SEED[role]}
+                            value={hexValue !== '' ? hexValue : STOCK_COLOR_SEEDS[modeTab][role]}
                             onChange={(event) => changeModeRole(role, event.target.value)}
                             aria-label={t('colors.pickColor', { role: roleLabel })}
                           />

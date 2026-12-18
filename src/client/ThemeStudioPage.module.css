@@ -1,13 +1,20 @@
 /* ==========================================================================
  * Theme Studio page — self-contained styles.
- * Every colour below comes from a `--dsw-alias-*` host token (optionally mixed
- * with `transparent`), so the studio follows the live theme, translucent
- * surfaces, and light/dark scheme without any hard-coded palette.
+ * Page controls take every colour from a `--dsw-alias-*` host token (optionally
+ * mixed with `transparent`), so the studio follows the live theme, translucent
+ * surfaces, and light/dark scheme without a hard-coded palette.
+ * Exception: badges overlaid on arbitrary thumbnail artwork use the fixed
+ * `--dct-media-chip-*` scrim below — host surface tokens can become transparent
+ * (media mode punches out `bg-base`) or match the artwork they sit on.
  * ========================================================================== */
 
 .page {
   --dct-accent: var(--dsw-alias-state-business-primary, var(--dsw-alias-brand-primary));
   --dct-surface: color-mix(in srgb, var(--dsw-alias-bg-layer-1) 86%, transparent);
+  --dct-media-chip-bg: rgba(10, 13, 22, 0.82);
+  --dct-media-chip-fg: #ffffff;
+  --dct-media-chip-border: rgba(255, 255, 255, 0.28);
+  --dct-media-chip-shadow: 0 1px 5px rgba(0, 0, 0, 0.35);
   box-sizing: border-box;
   width: 100%;
   height: 100%;
@@ -1020,9 +1027,10 @@
   height: 20px;
   padding: 0 7px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--dsw-alias-border-l2) 65%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-bg-base) 82%, transparent);
-  color: var(--dsw-alias-label-primary);
+  border: 1px solid var(--dct-media-chip-border);
+  background: var(--dct-media-chip-bg);
+  color: var(--dct-media-chip-fg);
+  box-shadow: var(--dct-media-chip-shadow);
   font-size: 10.5px;
   font-weight: 600;
   line-height: 1;
@@ -1046,9 +1054,10 @@
   max-width: calc(100% - 16px);
   padding: 0 7px;
   border-radius: 999px;
-  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 42%, transparent);
-  background: color-mix(in srgb, var(--dsw-alias-bg-base) 82%, transparent);
-  color: var(--dsw-alias-state-warn-label, var(--dsw-alias-state-warn-primary));
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-warn-primary) 72%, var(--dct-media-chip-border));
+  background: var(--dct-media-chip-bg);
+  color: var(--dct-media-chip-fg);
+  box-shadow: var(--dct-media-chip-shadow);
   font-size: 10.5px;
   font-weight: 650;
   line-height: 1;
