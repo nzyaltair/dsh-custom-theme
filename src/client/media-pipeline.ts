@@ -14,6 +14,7 @@ import { deleteBlobs, getBlob, putBlob } from './media-db.ts'
 
 /** Hard size cap for locally stored media (matches the IndexedDB budget). */
 export const MAX_MEDIA_BYTES = 200 * 1024 * 1024
+export const MAX_MEDIA_PIXELS = 100_000_000
 
 /** Comma-separated MIME allow-list; suitable for `<input accept={...}>`. */
 export const ACCEPTED_MEDIA_MIME =
@@ -38,6 +39,7 @@ const BLUR_RADIUS_PX = 24
 const POSTER_MAX_EDGE = 1920
 const THUMB_MAX_EDGE = 320
 const VIDEO_FRAME_TIMEOUT_MS = 3000
+const REMOTE_FETCH_TIMEOUT_MS = 15000
 const CONTAIN_BLUR_MAX_ASPECT = 1.15
 const PORTRAIT_TOP_ANCHOR_ASPECT = 0.7
 
@@ -149,6 +151,48 @@ function isPngHeader(bytes: Uint8Array): boolean {
     byteAt(bytes, 6) === 0x1a &&
     byteAt(bytes, 7) === 0x0a
   )
+}
+
+function isJpegHeader(bytes: Uint8Array): boolean {
+  return bytes.length >= 3 && byteAt(bytes, 0) === 0xff && byteAt(bytes, 1) === 0xd8 && byteAt(bytes, 2) === 0xff
+}
+
+function hasIsoBmffBrand(bytes: Uint8Array, brands: readonly string[]): boolean {
+  return bytes.length >= 12 && asciiAt(bytes, 4, 4) === 'ftyp' && brands.includes(asciiAt(bytes, 8, 4))
+}
+
+function hasValidMediaHeader(bytes: Uint8Array, mime: string): boolean {
+  switch (mime) {
+    case 'image/jpeg': return isJpegHeader(bytes)
+    case 'image/png':
+    case 'image/apng': return isPngHeader(bytes)
+    case 'image/gif': return isGifHeader(bytes)
+    case 'image/webp': return isWebpHeader(bytes)
+    case 'image/avif': return hasIsoBmffBrand(bytes, ['avif', 'avis'])
+    case 'video/mp4': return hasIsoBmffBrand(bytes, ['isom', 'iso2', 'mp41', 'mp42', 'M4V ', 'avc1'])
+    case 'video/quicktime': return hasIsoBmffBrand(bytes, ['qt  '])
+    case 'video/webm': return bytes.length >= 4 && byteAt(bytes, 0) === 0x1a && byteAt(bytes, 1) === 0x45 && byteAt(bytes, 2) === 0xdf && byteAt(bytes, 3) === 0xa3
+    case 'video/ogg': return asciiAt(bytes, 0, 4) === 'OggS'
+    default: return false
+  }
+}
+
+function assertPngDimensionsWithinBudget(bytes: Uint8Array): void {
+  if (!isPngHeader(bytes)) return
+  if (asciiAt(bytes, 12, 4) !== 'IHDR' || bytes.length < 24) {
+    throw new Error('Image content is not a valid PNG container.')
+  }
+  const width = readUint32Be(bytes, 16)
+  const height = readUint32Be(bytes, 20)
+  if (width === 0 || height === 0 || width * height > MAX_MEDIA_PIXELS) {
+    throw new Error(`Image dimensions exceed the ${MAX_MEDIA_PIXELS.toLocaleString()} pixel limit.`)
+  }
+}
+
+function assertDecodedDimensionsWithinBudget(width: number, height: number): void {
+  if (width <= 0 || height <= 0 || width * height > MAX_MEDIA_PIXELS) {
+    throw new Error(`Decoded media dimensions exceed the ${MAX_MEDIA_PIXELS.toLocaleString()} pixel limit.`)
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -799,12 +843,17 @@ export async function importLocalMediaFile(file: File): Promise<PreparedMediaRes
     throw new Error('Media file is empty.')
   }
 
+  const bytes = new Uint8Array(await file.slice(0, Math.min(file.size, 64 * 1024 * 1024)).arrayBuffer())
+  if (!hasValidMediaHeader(bytes, mime)) {
+    throw new Error('Media content does not match its declared type.')
+  }
+
   const isVideo = mime.startsWith('video/')
   let kind: MediaKind
   if (isVideo) {
     kind = 'video'
   } else {
-    const bytes = new Uint8Array(await file.arrayBuffer())
+    assertPngDimensionsWithinBudget(bytes)
     kind = detectAnimatedImage(bytes, mime) ? 'animated-image' : 'image'
   }
 
@@ -837,6 +886,7 @@ export async function importLocalMediaFile(file: File): Promise<PreparedMediaRes
         try {
           width = frame.width
           height = frame.height
+          assertDecodedDimensionsWithinBudget(width, height)
           const stats = sampleBitmapStats(frame.source as unknown as ImageBitmap)
           isDark = stats.isDark
           dominantAccent = stats.dominantAccent
@@ -855,6 +905,7 @@ export async function importLocalMediaFile(file: File): Promise<PreparedMediaRes
         try {
           width = bitmap.width
           height = bitmap.height
+          assertDecodedDimensionsWithinBudget(width, height)
           const stats = sampleBitmapStats(bitmap)
           isDark = stats.isDark
           dominantAccent = stats.dominantAccent
@@ -943,15 +994,21 @@ export async function importRemoteMediaUrl(url: string): Promise<PreparedMediaRe
   }
 
   if (typeof fetch === 'function') {
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+    const timer = controller === undefined ? undefined : setTimeout(() => controller.abort(), REMOTE_FETCH_TIMEOUT_MS)
     try {
-      const response = await fetch(parsed.href, { mode: 'cors' })
+      const response = await fetch(parsed.href, {
+        mode: 'cors',
+        ...(controller === undefined ? {} : { signal: controller.signal }),
+      })
       if (response.ok) {
-        const fetched = await response.blob()
-        const declaredMime = normalizeMime(fetched.type)
+        const fetched = await readRemoteBlobWithinLimit(response, MAX_MEDIA_BYTES)
+        const declaredMime = fetched === null ? '' : normalizeMime(fetched.type)
         const extensionMime = MIME_BY_EXTENSION[extensionFromPath(parsed.pathname)] ?? ''
         const effectiveMime =
           declaredMime === '' || declaredMime === 'application/octet-stream' ? extensionMime : declaredMime
         if (
+          fetched !== null &&
           ACCEPTED_MEDIA_MIME_SET.has(effectiveMime) &&
           fetched.size > 0 &&
           fetched.size <= MAX_MEDIA_BYTES
@@ -967,9 +1024,51 @@ export async function importRemoteMediaUrl(url: string): Promise<PreparedMediaRe
       }
     } catch {
       // CORS / network / decode failure: degrade to remote-hosted media below.
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
     }
   }
   return buildRemoteFallback(parsed, raw)
+}
+
+/**
+ * Read a fetch response into a Blob without ever buffering more than `limit`
+ * bytes. The Content-Length header is only a hint: streams that lie about (or
+ * omit) their size are counted chunk by chunk and cancelled once over budget.
+ * Returns `null` when the body is empty or exceeds the budget.
+ */
+async function readRemoteBlobWithinLimit(response: Response, limit: number): Promise<Blob | null> {
+  const declared = Number(response.headers.get('content-length'))
+  if (Number.isFinite(declared) && declared > limit) {
+    await response.body?.cancel().catch(() => undefined)
+    return null
+  }
+  const mime = normalizeMime(response.headers.get('content-type') ?? '')
+  if (response.body === null) {
+    const blob = await response.blob()
+    if (blob.size === 0 || blob.size > limit) return null
+    return new Blob([blob], { type: mime || blob.type })
+  }
+  const reader = response.body.getReader()
+  const chunks: BlobPart[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (value === undefined) continue
+      total += value.byteLength
+      if (total > limit) {
+        await reader.cancel().catch(() => undefined)
+        return null
+      }
+      chunks.push(value as unknown as BlobPart)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  if (total === 0) return null
+  return new Blob(chunks, { type: mime || 'application/octet-stream' })
 }
 
 // ---------------------------------------------------------------------------

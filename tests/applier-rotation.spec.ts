@@ -8,6 +8,7 @@
  * resolution can be controlled deterministically.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { applierBenchmarkEnabled, readApplierBenchmarkOptions, runApplierBenchmark } from './applier-benchmark.ts'
 import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
 import {
   BG_LAYER_ID,
@@ -194,12 +195,21 @@ Object.defineProperty(document, 'hidden', { configurable: true, get: () => visib
 function makeCtx(activeScheme: 'light' | 'dark' = 'light') {
   const removeOverrides = vi.fn()
   const overrideTokens = vi.fn(() => removeOverrides)
-  const setTheme = vi.fn()
+  let preference = 'system'
+  let active = activeScheme
+  let revision = 1
   const getTheme = vi.fn(() => ({
-    preference: 'system',
-    active: { id: `theme-${activeScheme}`, colorScheme: activeScheme },
-    revision: 1,
+    preference,
+    active: { id: `theme-${active}`, colorScheme: active },
+    revision,
   }))
+  const setTheme = vi.fn((id: string) => {
+    if (id !== 'system' && id !== 'light' && id !== 'dark') return
+    if (preference === id) return
+    preference = id
+    active = id === 'system' ? activeScheme : id
+    revision += 1
+  })
   const ctx = {
     effect: vi.fn(),
     locale: { register: vi.fn(), bind: vi.fn() },
@@ -315,6 +325,16 @@ describe('ThemeApplier', () => {
     expect(css).not.toContain('body:has(input[type="range"]:active)')
     expect(css).toMatch(/@media \(max-width: 760px\)/)
     expect(css).toContain('html[data-dsw-narrow-degrade] {\n    --dsw-theme-narrow-offset-x: 0%;')
+  })
+
+  it('replaces an existing applier in the same document instead of duplicating owned nodes', () => {
+    const first = mount().applier
+    first.apply(makeSnapshot({ media: { kind: 'image', remoteUrl: REMOTE_IMAGE } }))
+    const second = mount().applier
+    expect(document.querySelectorAll(`#${STYLE_ID}`)).toHaveLength(1)
+    expect(document.querySelectorAll(`#${BG_LAYER_ID}`)).toHaveLength(1)
+    first.dispose()
+    second.dispose()
   })
 
   const expectedTiling: Record<TilingMode, { size: string; repeat: string; fit: string }> = {
@@ -940,27 +960,36 @@ describe('ThemeApplier', () => {
     expect(css).toContain('--dsw-theme-narrow-offset-y: 0%;')
   })
 
-  it('binds color scheme only when light/dark differs from the active scheme', () => {
+  it('binds color scheme only when light/dark differs and restores the original preference', () => {
     const light = mount('light')
     light.applier.apply(makeSnapshot({ visuals: { colorSchemeBinding: 'dark' } }))
-    expect(light.setTheme).toHaveBeenCalledTimes(1)
-    expect(light.setTheme).toHaveBeenLastCalledWith('dark')
-
-    light.setTheme.mockClear()
+    expect(light.setTheme.mock.calls.map((call) => call[0])).toEqual(['dark'])
     light.applier.apply(makeSnapshot({ visuals: { colorSchemeBinding: 'light' } }))
-    expect(light.setTheme).not.toHaveBeenCalled()
-
+    expect(light.setTheme.mock.calls.map((call) => call[0])).toEqual(['dark', 'light'])
     light.applier.apply(makeSnapshot({ visuals: { colorSchemeBinding: 'auto' } }))
-    expect(light.setTheme).not.toHaveBeenCalled()
+    expect(light.setTheme.mock.calls.map((call) => call[0])).toEqual(['dark', 'light', 'system'])
 
     const dark = mount('dark')
     dark.applier.apply(makeSnapshot({ visuals: { colorSchemeBinding: 'dark' } }))
     expect(dark.setTheme).not.toHaveBeenCalled()
     dark.applier.apply(makeSnapshot({ visuals: { colorSchemeBinding: 'light' } }))
-    expect(dark.setTheme).toHaveBeenCalledTimes(1)
-    expect(dark.setTheme).toHaveBeenLastCalledWith('light')
+    expect(dark.setTheme.mock.calls.map((call) => call[0])).toEqual(['light'])
     dark.applier.apply(makeSnapshot({ visuals: { colorSchemeBinding: 'auto' } }))
-    expect(dark.setTheme).toHaveBeenCalledTimes(1)
+    expect(dark.setTheme.mock.calls.map((call) => call[0])).toEqual(['light', 'system'])
+  })
+
+  it('dispose restores the original theme preference unless the user changed it afterwards', () => {
+    const first = mount('light')
+    first.applier.apply(makeSnapshot({ visuals: { colorSchemeBinding: 'dark' } }))
+    first.applier.dispose()
+    expect(first.setTheme.mock.calls.map((call) => call[0])).toEqual(['dark', 'system'])
+
+    const second = mount('dark')
+    second.applier.apply(makeSnapshot({ visuals: { colorSchemeBinding: 'light' } }))
+    second.setTheme('dark') // user explicitly chooses another theme while the plugin is active
+    second.setTheme.mockClear()
+    second.applier.dispose()
+    expect(second.setTheme).not.toHaveBeenCalled()
   })
 
   it('plays and configures the video layer, maps object-fit, and falls back on decode errors', () => {
@@ -1098,6 +1127,32 @@ describe('ThemeApplier', () => {
     expect(bgImage()).toBe(`url("${posterUrl}")`)
   })
 
+  it('honors prefers-reduced-motion for animated wallpaper and releases its media listener', async () => {
+    let onChange: (() => void) | undefined
+    const query = {
+      matches: true,
+      addEventListener: vi.fn((_type: string, listener: () => void) => { onChange = listener }),
+      removeEventListener: vi.fn(),
+    }
+    vi.stubGlobal('matchMedia', vi.fn(() => query))
+    getBlobMock.mockImplementation(async () => new Blob(['img'], { type: 'image/gif' }))
+    const { applier } = mount()
+    applier.apply(makeSnapshot({
+      media: { kind: 'animated-image', blobKey: 'anim-key', posterKey: 'poster-key' },
+      performance: { pauseOnBlur: false },
+    }))
+    await flush()
+    const [animUrl, posterUrl] = createObjectUrl.mock.results.map((result) => result.value as string)
+    const bgImage = () => document.documentElement.style.getPropertyValue('--dsw-theme-bg-image')
+    expect(bgImage()).toBe(`url("${posterUrl}")`)
+
+    query.matches = false
+    onChange?.()
+    expect(bgImage()).toBe(`url("${animUrl}")`)
+    applier.dispose()
+    expect(query.removeEventListener).toHaveBeenCalledTimes(1)
+  })
+
   it('shows the blur backdrop only for contain-blur, preferring the pre-rendered blob over the CSS fallback', async () => {
     getBlobMock.mockImplementation(async (key) => {
       if (key === 'main-key') return new Blob(['main'], { type: 'image/png' })
@@ -1205,6 +1260,9 @@ describe('ThemeApplier', () => {
     expect(removeOverrides).toHaveBeenCalledTimes(1)
     expect(document.getElementById(STYLE_ID)).toBeNull()
     expect(document.getElementById(BG_LAYER_ID)).toBeNull()
+    // The drag marker belongs to the studio UI, not to the applier.
+    expect(body.hasAttribute('data-dsw-sliding')).toBe(true)
+    body.removeAttribute('data-dsw-sliding')
     for (const el of [root, body]) {
       expect([...el.attributes].filter((attr) => attr.name.startsWith('data-dsw-'))).toEqual([])
       const remaining: string[] = []
@@ -1229,6 +1287,30 @@ describe('ThemeApplier', () => {
     document.dispatchEvent(new Event('visibilitychange'))
     expect(playSpy).not.toHaveBeenCalled()
     expect(pauseSpy).not.toHaveBeenCalled()
+  })
+
+  it('dispose restores pre-existing host values and leaves third-party changes alone', () => {
+    const root = document.documentElement
+    const body = document.body
+    root.setAttribute('data-dsw-has-bg', 'host-original')
+    root.style.setProperty('--dsw-theme-bg-size', 'host-size')
+    body.style.setProperty('--dsw-mask-blur', 'host-mask')
+    const first = mount()
+    first.applier.apply(makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+      visuals: { glassBlur: 6, surfaceAlpha: 0.5, sidebarAlpha: 0.5 },
+    }))
+    expect(root.style.getPropertyValue('--dsw-theme-bg-size')).not.toBe('host-size')
+    first.applier.dispose()
+    expect(root.getAttribute('data-dsw-has-bg')).toBe('host-original')
+    expect(root.style.getPropertyValue('--dsw-theme-bg-size')).toBe('host-size')
+    expect(body.style.getPropertyValue('--dsw-mask-blur')).toBe('host-mask')
+
+    const second = mount()
+    second.applier.apply(makeSnapshot({ visuals: { glassBlur: 4, surfaceAlpha: 0.5 } }))
+    body.style.setProperty('--dsw-mask-blur', 'third-party-mask')
+    second.applier.dispose()
+    expect(body.style.getPropertyValue('--dsw-mask-blur')).toBe('third-party-mask')
   })
 
   it('apply(undefined) resets the projected state while keeping the sheet and layer mounted', () => {
@@ -1280,6 +1362,190 @@ describe('ThemeApplier', () => {
     const liveUrls = createObjectUrl.mock.results.map((result) => result.value as string)
     for (const url of liveUrls) expect(revokeObjectUrl).toHaveBeenCalledWith(url)
   })
+
+  it('refreshes cached derived colors when media accent changes or after reset', () => {
+    const { applier } = mount()
+    const root = document.documentElement
+    const palettes = {
+      light: { ...STOCK_VISUAL_SETTINGS.light, accent: '' },
+      dark: { ...STOCK_VISUAL_SETTINGS.dark, accent: '' },
+    }
+    const first = makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE, dominantAccent: '#ff0000' },
+      visuals: palettes,
+    })
+    applier.apply(first)
+    const firstSelection = root.style.getPropertyValue('--dsw-theme-selection-bg-light')
+    expect(firstSelection).toMatch(/^#[0-9a-f]{6}$/)
+
+    applier.apply(makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE, dominantAccent: '#0000ff' },
+      visuals: palettes,
+    }))
+    const secondSelection = root.style.getPropertyValue('--dsw-theme-selection-bg-light')
+    expect(secondSelection).toMatch(/^#[0-9a-f]{6}$/)
+    expect(secondSelection).not.toBe(firstSelection)
+
+    applier.apply(undefined)
+    expect(root.style.getPropertyValue('--dsw-theme-selection-bg-light')).toBe('')
+    applier.apply(first)
+    expect(root.style.getPropertyValue('--dsw-theme-selection-bg-light')).toBe(firstSelection)
+  })
+
+  it('refreshes cached bubble ink when the chat scrim changes', () => {
+    const { applier } = mount()
+    const root = document.documentElement
+    const visuals = {
+      ...STOCK_VISUAL_SETTINGS,
+      surfaceAlpha: 0.2,
+      light: { ...STOCK_VISUAL_SETTINGS.light, background: '#ffffff', panel: '#ffffff' },
+      dark: { ...STOCK_VISUAL_SETTINGS.dark },
+    }
+    const applyScrim = (scrim: number) => applier.apply(makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE, isDark: true, dominantAccent: '#888888' },
+      visuals: { ...visuals, scrimMode: 'gradient', scrim, chatBackdropAlpha: 0 },
+    }))
+
+    applyScrim(0)
+    const firstInk = root.style.getPropertyValue('--dsw-theme-bubble-ink-light')
+    expect(firstInk).toMatch(/^#[0-9a-f]{6}$/)
+
+    applyScrim(1)
+    const secondInk = root.style.getPropertyValue('--dsw-theme-bubble-ink-light')
+    expect(secondInk).toMatch(/^#[0-9a-f]{6}$/)
+    expect(secondInk).not.toBe(firstInk)
+  })
+
+  it('does not re-clear already hidden scrim blocks on repeated non-region applies', () => {
+    const { applier } = mount()
+    applier.apply(makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+      visuals: { scrimMode: 'gradient', scrim: 0.4 },
+    }))
+    const removeProperty = vi.spyOn(CSSStyleDeclaration.prototype, 'removeProperty')
+    try {
+      applier.apply(makeSnapshot({
+        media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+        visuals: { scrimMode: 'gradient', scrim: 0.5 },
+      }))
+      expect(removeProperty).not.toHaveBeenCalled()
+    } finally {
+      removeProperty.mockRestore()
+    }
+  })
+
+  it('reuses measured region geometry when only scrim strength changes', () => {
+    const { applier } = mount()
+    applier.apply(makeSnapshot({
+      media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+      visuals: { scrimMode: 'region', scrimChat: 0.4 },
+    }))
+    const rectRead = vi.spyOn(Element.prototype, 'getBoundingClientRect')
+    const query = vi.spyOn(Document.prototype, 'querySelector')
+    try {
+      applier.apply(makeSnapshot({
+        media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+        visuals: { scrimMode: 'region', scrimChat: 0.8 },
+      }))
+      expect(rectRead).not.toHaveBeenCalled()
+      expect(query).not.toHaveBeenCalled()
+    } finally {
+      rectRead.mockRestore()
+      query.mockRestore()
+    }
+  })
+
+  it.skipIf(!applierBenchmarkEnabled())(
+    'reports opt-in jsdom slider-like apply latency and DOM counts',
+    () => {
+      const options = readApplierBenchmarkOptions()
+      const iterations = options.iterations
+      const results: ReturnType<typeof runApplierBenchmark> = []
+      const snapshotsFor = (patchVisuals: (t: number) => Partial<VisualSettings>) =>
+        Array.from({ length: iterations }, (_, index) => {
+          const t = iterations === 1 ? 0.5 : index / (iterations - 1)
+          return makeSnapshot({
+            media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+            visuals: { ...DEFAULT_VISUAL_SETTINGS, ...patchVisuals(t) },
+          })
+        })
+      const run = (
+        name: string,
+        snapshots: readonly ResolvedThemeSnapshot[],
+        before?: () => () => void,
+      ): void => {
+        const cleanup = before?.()
+        const { applier, overrideTokens } = mount()
+        try {
+          results.push(...runApplierBenchmark([{
+            name,
+            apply: (frame) => applier.apply(snapshots[frame % snapshots.length]),
+            hostOverrideCalls: () => overrideTokens.mock.calls.length,
+          }], options))
+        } finally {
+          applier.dispose()
+          cleanup?.()
+        }
+      }
+
+      run('gradient-scrim-wallpaper', snapshotsFor((t) => ({
+        scrimMode: 'gradient',
+        scrimDirection: 'left',
+        scrim: 0.05 + 0.9 * t,
+      })))
+      run('region-scrim-wallpaper', snapshotsFor((t) => ({
+        scrimMode: 'region',
+        scrimChat: 0.1 + 0.8 * t,
+      })), () => {
+        const host = document.createElement('div')
+        host.id = 'root'
+        const sidebar = document.createElement('aside')
+        sidebar.className = '_sidebarCol_bench'
+        const centerCol = document.createElement('div')
+        centerCol.className = '_centerCol_bench'
+        const header = document.createElement('header')
+        header.setAttribute('data-window-drag', '')
+        const scroller = document.createElement('div')
+        scroller.style.overflowY = 'auto'
+        const chat = document.createElement('div')
+        chat.setAttribute('data-chat-flow', '')
+        scroller.append(chat)
+        centerCol.append(header, scroller)
+        const rightbar = document.createElement('aside')
+        rightbar.setAttribute('data-sidebar-right-panel', 'push')
+        rightbar.setAttribute('data-sidebar-right-open', '')
+        host.append(sidebar, centerCol, rightbar)
+        const rectOf = (left: number, top: number, width: number, height: number): DOMRect =>
+          ({
+            left, top, width, height,
+            right: left + width, bottom: top + height, x: left, y: top,
+            toJSON: () => ({}),
+          }) as DOMRect
+        const rects = new Map<Element, DOMRect>([
+          [sidebar, rectOf(0, 0, 240, 768)],
+          [centerCol, rectOf(240, 0, 544, 768)],
+          [header, rectOf(240, 0, 544, 48)],
+          [scroller, rectOf(240, 48, 544, 720)],
+          [chat, rectOf(280, 48, 464, 720)],
+          [rightbar, rectOf(784, 0, 240, 768)],
+        ])
+        const originalGetRect = Element.prototype.getBoundingClientRect
+        Element.prototype.getBoundingClientRect = function getBenchRect(this: Element): DOMRect {
+          return rects.get(this) ?? originalGetRect.call(this)
+        }
+        document.body.append(host)
+        return () => {
+          host.remove()
+          Element.prototype.getBoundingClientRect = originalGetRect
+        }
+      })
+      run('glass-blur-wallpaper', snapshotsFor((t) => ({ glassBlur: 0.5 + 15.5 * t })))
+      run('surface-alpha-wallpaper', snapshotsFor((t) => ({ surfaceAlpha: 0.25 + 0.7 * t })))
+
+      console.log(`[applier-benchmark] ${JSON.stringify({ options, results })}`)
+    },
+    60_000,
+  )
 })
 
 // ── Rotation pickers ────────────────────────────────────────────────────────

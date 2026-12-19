@@ -32,6 +32,7 @@ function openMediaDb(): Promise<IDBDatabase> {
       return
     }
     const request = indexedDB.open(MEDIA_DB_NAME, MEDIA_DB_VERSION)
+    let settled = false
     request.onupgradeneeded = () => {
       const db = request.result
       if (!db.objectStoreNames.contains(BLOB_STORE)) {
@@ -40,6 +41,11 @@ function openMediaDb(): Promise<IDBDatabase> {
     }
     request.onsuccess = () => {
       const db = request.result
+      if (settled) {
+        db.close()
+        return
+      }
+      settled = true
       // Another tab upgrading the schema must not be blocked by this handle.
       db.onversionchange = () => {
         db.close()
@@ -47,7 +53,14 @@ function openMediaDb(): Promise<IDBDatabase> {
       resolve(db)
     }
     request.onerror = () => {
+      if (settled) return
+      settled = true
       reject(request.error ?? new Error('Failed to open the media database.'))
+    }
+    request.onblocked = () => {
+      if (settled) return
+      settled = true
+      reject(new Error('Media database upgrade is blocked by another open tab.'))
     }
   })
 }

@@ -11,6 +11,7 @@ import {
   type CSSProperties,
   type ChangeEvent,
   type ReactNode,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -46,20 +47,19 @@ import {
   isModeRoleOverridden,
   isScalarOverridden,
   mergeVisualSettings,
+  parseWorkspaceBundle,
   type ColorSchemeBinding,
   type ChatAlign,
-  type MediaKind,
   type ModePalette,
   type ScrimDirection,
   type ScalarVisualKey,
   type ThemeColorRole,
   type ThemeMode,
-  type ThemeProfile,
   type TilingMode,
   type VisualSettings,
 } from '../theme-schema.ts'
 import { DARK_PRESETS, LIGHT_PRESETS, type ThemePreset } from './tokens.ts'
-import { getBlob } from './media-db.ts'
+import { ProfileCard } from './profile-card.tsx'
 import { SCRIM_REGION_ROWS, STOCK_COLOR_SEEDS, cx, formatPercent, formatSignedPercent } from './ui-shared.ts'
 import { ACCEPTED_MEDIA_MIME } from './media-pipeline.ts'
 import type { ThemeStudioActions, ThemeStudioState } from './store.ts'
@@ -134,20 +134,6 @@ type NumericScalarKey =
   | 'emphasisAlpha'
 
 type FilterKind = 'all' | 'favorites' | 'rotation'
-
-const MEDIA_KIND_LABEL: Record<MediaKind, string> = {
-  none: 'card.mediaNone',
-  image: 'card.mediaImage',
-  'animated-image': 'card.mediaAnimated',
-  video: 'card.mediaVideo',
-}
-
-const MEDIA_KIND_ICON: Record<MediaKind, IconName> = {
-  none: 'palette',
-  image: 'image',
-  'animated-image': 'film',
-  video: 'video',
-}
 
 const FILTER_LABEL: Record<FilterKind, string> = {
   all: 'library.filterAll',
@@ -742,90 +728,6 @@ function SwitchRow({ title, hint, checked, onChange, testId }: SwitchRowProps) {
   )
 }
 
-/**
- * Library card thumbnail. Resolves the preview in priority order:
- * IndexedDB `thumbKey → posterKey → blobKey`, then `remoteUrl`, then the
- * stored `fallbackGradient` (or a token-tinted placeholder). Object URLs are
- * always revoked when the source changes or the card unmounts.
- */
-function ProfileThumbnail({ profile }: { profile: ThemeProfile }) {
-  const { media } = profile
-  const idbKey = media.thumbKey || media.posterKey || media.blobKey
-  const [resolved, setResolved] = useState<{ key: string; url: string | null } | null>(null)
-  const [remoteFailed, setRemoteFailed] = useState(false)
-
-  useEffect(() => {
-    setRemoteFailed(false)
-    if (idbKey === '') {
-      setResolved(null)
-      return
-    }
-    let cancelled = false
-    let objectUrl: string | null = null
-    setResolved(null)
-    void getBlob(idbKey)
-      .then((blob) => {
-        if (cancelled) return
-        if (blob !== null && typeof URL.createObjectURL === 'function') {
-          objectUrl = URL.createObjectURL(blob)
-          setResolved({ key: idbKey, url: objectUrl })
-        } else {
-          setResolved({ key: idbKey, url: null })
-        }
-      })
-      .catch(() => {
-        if (!cancelled) setResolved({ key: idbKey, url: null })
-      })
-    return () => {
-      cancelled = true
-      if (objectUrl !== null && typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(objectUrl)
-    }
-  }, [idbKey])
-
-  const kindIcon = MEDIA_KIND_ICON[media.kind]
-  const fallbackGradient = media.fallbackGradient.trim()
-  const accent =
-    profile.overrides.light?.accent || profile.overrides.dark?.accent || media.dominantAccent
-  const accentStyle: CSSProperties | undefined =
-    fallbackGradient === '' && accent !== ''
-      ? { backgroundImage: `linear-gradient(135deg, ${accent} 0%, transparent 100%)` }
-      : undefined
-  const gradientStyle: CSSProperties | undefined =
-    fallbackGradient !== '' ? { background: fallbackGradient } : accentStyle
-
-  if (idbKey !== '') {
-    if (resolved !== null && resolved.key === idbKey && resolved.url !== null) {
-      return <img className={styles.thumbImage} src={resolved.url} alt="" draggable={false} />
-    }
-    if (resolved === null) {
-      return (
-        <span className={cx(styles.thumbImage, styles.thumbFallback)} aria-hidden="true">
-          <Icon name={kindIcon} size={22} />
-        </span>
-      )
-    }
-  }
-
-  const remoteReady = media.kind !== 'none' && media.remoteUrl !== '' && !remoteFailed
-  if (remoteReady) {
-    return (
-      <img
-        className={styles.thumbImage}
-        src={media.remoteUrl}
-        alt=""
-        loading="lazy"
-        draggable={false}
-        onError={() => setRemoteFailed(true)}
-      />
-    )
-  }
-
-  return (
-    <span className={cx(styles.thumbImage, styles.thumbFallback)} style={gradientStyle} aria-hidden="true">
-      <Icon name={kindIcon} size={22} />
-    </span>
-  )
-}
 
 export function ThemeStudioPage(props: ThemeStudioPageProps) {
   const { t, useStore } = props
@@ -857,16 +759,27 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
   const [renameDraft, setRenameDraft] = useState('')
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null)
   const [confirmResetAll, setConfirmResetAll] = useState(false)
+  const [pendingBundle, setPendingBundle] = useState<{ text: string; names: string[] } | null>(null)
+  const [importFileError, setImportFileError] = useState<string | null>(null)
   const [modeTab, setModeTab] = useState<ThemeMode>('light')
   const [customInterval, setCustomInterval] = useState(String(rotation.intervalMinutes))
   const [perfOpen, setPerfOpen] = useState(false)
   const importInputRef = useRef<HTMLInputElement | null>(null)
+  const exportUrlsRef = useRef(new Set<string>())
+  const exportTimersRef = useRef(new Set<number>())
   // While a card's inline rename editor is open, the inspector shows the same form instead of duplicating it.
   const showInspectorRename = editingProfile !== null && renamingId === editingProfile.id
 
   useEffect(() => {
     setCustomInterval(String(rotation.intervalMinutes))
   }, [rotation.intervalMinutes])
+
+  useEffect(() => () => {
+    for (const timer of exportTimersRef.current) window.clearTimeout(timer)
+    for (const url of exportUrlsRef.current) URL.revokeObjectURL(url)
+    exportTimersRef.current.clear()
+    exportUrlsRef.current.clear()
+  }, [])
 
   const rotationPoolCount = useMemo(() => profiles.filter((profile) => profile.inRotation).length, [profiles])
   const favoriteCount = useMemo(() => profiles.filter((profile) => profile.favorite).length, [profiles])
@@ -900,25 +813,42 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
     if (editingProfile !== null) props.resetProfileScalar(editingProfile.id, key)
   }
 
-  const startRename = (profile: ThemeProfile) => {
-    setRenamingId(profile.id)
-    setRenameDraft(profile.name)
+  const startRename = useCallback((profileId: string, name: string) => {
+    setRenamingId(profileId)
+    setRenameDraft(name)
     setConfirmDeleteId(null)
-  }
-  const cancelRename = () => {
+  }, [])
+  const cancelRename = useCallback(() => {
     setRenamingId(null)
     setRenameDraft('')
-  }
-  const commitRename = (profileId: string) => {
-    const name = renameDraft.trim()
-    if (name !== '') props.renameProfile(profileId, name)
-    cancelRename()
-  }
+  }, [])
+  const commitRename = useCallback((profileId: string, draft: string) => {
+    const name = draft.trim()
+    if (name !== '' && props.renameProfile(profileId, name)) cancelRename()
+  }, [cancelRename, props.renameProfile])
+
+  const cardActions = useMemo(
+    () => ({
+      selectProfile: props.selectProfile,
+      toggleInRotation: props.toggleInRotation,
+      toggleFavorite: props.toggleFavorite,
+      duplicateProfile: props.duplicateProfile,
+      deleteProfile: props.deleteProfile,
+    }),
+    [
+      props.deleteProfile,
+      props.duplicateProfile,
+      props.selectProfile,
+      props.toggleFavorite,
+      props.toggleInRotation,
+    ],
+  )
 
   const handleBatchFiles = (event: ChangeEvent<HTMLInputElement>) => {
     const input = event.currentTarget
     const files = input.files
     if (files === null || files.length === 0) return
+    setImportFileError(null)
     void props.importFiles(Array.from(files))
     input.value = ''
   }
@@ -974,6 +904,7 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
     if (typeof URL.createObjectURL !== 'function') return
     const blob = new Blob([json], { type: 'application/json' })
     const url = URL.createObjectURL(blob)
+    exportUrlsRef.current.add(url)
     const anchor = document.createElement('a')
     anchor.href = url
     anchor.download = `dsh-custom-theme-${new Date().toISOString().slice(0, 10)}.json`
@@ -981,20 +912,38 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
     document.body.appendChild(anchor)
     anchor.click()
     anchor.remove()
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    const timer = window.setTimeout(() => {
+      URL.revokeObjectURL(url)
+      exportUrlsRef.current.delete(url)
+      exportTimersRef.current.delete(timer)
+    }, 1000)
+    exportTimersRef.current.add(timer)
   }
 
   const handleImportFile = (event: ChangeEvent<HTMLInputElement>) => {
     const input = event.currentTarget
     const file = input.files?.[0]
     if (file === undefined) return
+    input.value = ''
+    setImportFileError(null)
+    if (file.size > 5 * 1024 * 1024) {
+      setImportFileError(t('actions.importTooLarge'))
+      return
+    }
     void file
       .text()
       .then((text) => {
-        props.importBundle(text)
+        try {
+          const parsed = parseWorkspaceBundle(text)
+          setPendingBundle({ text, names: parsed.profiles.map((profile) => profile.name) })
+        } catch {
+          // Let the action surface the precise parse/validation error as status.
+          props.importBundle(text)
+        }
       })
       .catch((error) => {
         void error
+        setImportFileError(t('actions.importReadFailed'))
       })
       .finally(() => {
         input.value = ''
@@ -1121,6 +1070,31 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
                 aria-label={t('actions.import')}
                 tabIndex={-1}
               />
+              {importFileError !== null && <span className={styles.fieldError} role="alert">{importFileError}</span>}
+              {pendingBundle !== null ? (
+                <span className={styles.confirmInline} role="group" aria-label={t('actions.importPreviewAria')}>
+                  <span className={styles.confirmText}>
+                    {t('actions.importPreview', {
+                      count: pendingBundle.names.length,
+                      names: pendingBundle.names.join(', '),
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    className={styles.button}
+                    onClick={() => {
+                      const text = pendingBundle.text
+                      setPendingBundle(null)
+                      props.importBundle(text)
+                    }}
+                  >
+                    {t('actions.importConfirm')}
+                  </button>
+                  <button type="button" className={styles.ghostButton} onClick={() => setPendingBundle(null)}>
+                    {t('actions.cancel')}
+                  </button>
+                </span>
+              ) : null}
               {confirmResetAll ? (
                 <span className={styles.confirmInline} role="group" aria-label={t('actions.resetAllConfirm')}>
                   <span className={styles.confirmText}>{t('actions.resetAllConfirm')}</span>
@@ -1144,6 +1118,7 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
                 </button>
               )}
             </div>
+            <p className={styles.libraryHint}>{t('actions.bundleHint')}</p>
           </div>
 
           <section className={styles.rotationBar} aria-label={t('rotation.title')}>
@@ -1393,6 +1368,9 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
                 <div className={styles.progressHeader}>
                   <span className={styles.spinner} aria-hidden="true" />
                   <span>{t('library.importing', { current: importProgress.current, total: importProgress.total })}</span>
+                  <button type="button" className={styles.ghostButton} onClick={props.cancelImport}>
+                    {t('library.cancelImport')}
+                  </button>
                 </div>
                 <div className={styles.progressTrack}>
                   <div
@@ -1445,136 +1423,34 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
             ) : (
               <div className={styles.profileGrid}>
                 {visibleProfiles.map((profile) => {
-                  const isActive = activeProfileId === profile.id
                   const isEditing = editingProfileId === profile.id
-                  const overrideCount = countProfileOverrides(profile)
-                  const showInspectorRename = isEditing && renamingId === profile.id
+                  const isRenaming = renamingId === profile.id
+                  const showInspectorRename = isEditing && isRenaming
+                  const renameEditor = isRenaming && !showInspectorRename
+                    ? (
+                      <RenameEditor
+                        draft={renameDraft}
+                        onDraftChange={setRenameDraft}
+                        onSubmit={() => commitRename(profile.id, renameDraft)}
+                        onCancel={cancelRename}
+                        t={t}
+                      />
+                    )
+                    : null
                   return (
-                    <article
+                    <ProfileCard
                       key={profile.id}
-                      className={cx(styles.card, isActive && styles.cardActive, isEditing && styles.cardEditing)}
-                      data-testid={`profile-card-${profile.id}`}
-                      data-active={isActive ? 'true' : 'false'}
-                    >
-                      <button
-                        type="button"
-                        className={styles.cardPreviewButton}
-                        onClick={() => props.selectProfile(profile.id)}
-                        aria-label={t('card.activateAria', { name: profile.name })}
-                        aria-pressed={isActive}
-                        data-testid={`profile-activate-${profile.id}`}
-                      >
-                        <ProfileThumbnail profile={profile} />
-                        <span className={styles.mediaBadge}>{t(MEDIA_KIND_LABEL[profile.media.kind])}</span>
-                        {isActive && <span className={cx(styles.activeBadge, styles.cardActiveBadge)}>{t('card.active')}</span>}
-                        {overrideCount > 0 && (
-                          <span className={styles.overrideCountBadge}>{t('card.overrides', { count: overrideCount })}</span>
-                        )}
-                      </button>
-                      <div className={styles.cardBody}>
-                        <div className={styles.cardTitleRow}>
-                          {renamingId === profile.id && !showInspectorRename ? (
-                            <RenameEditor
-                              draft={renameDraft}
-                              onDraftChange={setRenameDraft}
-                              onSubmit={() => commitRename(profile.id)}
-                              onCancel={cancelRename}
-                              t={t}
-                            />
-                          ) : (
-                            <button
-                              type="button"
-                              className={styles.cardName}
-                              onClick={() => props.selectProfile(profile.id)}
-                              title={t('card.clickToActivate')}
-                            >
-                              {profile.name}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className={styles.iconButton}
-                            onClick={() => startRename(profile)}
-                            aria-label={t('card.rename')}
-                            title={t('card.rename')}
-                          >
-                            <Icon name="edit" size={14} />
-                          </button>
-                        </div>
-                        <div className={styles.cardActions}>
-                          <label
-                            className={cx(styles.rotationCheck, profile.inRotation && styles.rotationCheckOn)}
-                            title={t('card.rotationAria', { name: profile.name })}
-                          >
-                            <input
-                              type="checkbox"
-                              className={styles.srOnly}
-                              checked={profile.inRotation}
-                              onChange={() => props.toggleInRotation(profile.id)}
-                              aria-label={t('card.rotationAria', { name: profile.name })}
-                              data-testid={`profile-rotation-${profile.id}`}
-                            />
-                            <span className={styles.checkBox} aria-hidden="true">
-                              {profile.inRotation && <Icon name="check" size={11} />}
-                            </span>
-                            <span>{t('card.rotationLabel')}</span>
-                          </label>
-                          <span className={styles.cardActionSpacer} />
-                          <button
-                            type="button"
-                            className={cx(styles.iconButton, profile.favorite && styles.starActive)}
-                            onClick={() => props.toggleFavorite(profile.id)}
-                            aria-pressed={profile.favorite}
-                            aria-label={t('card.favoriteAria', { name: profile.name })}
-                            title={profile.favorite ? t('card.unfavorite') : t('card.favorite')}
-                            data-testid={`profile-favorite-${profile.id}`}
-                          >
-                            <Icon name="star" size={15} filled={profile.favorite} />
-                          </button>
-                          <button
-                            type="button"
-                            className={styles.iconButton}
-                            onClick={() => props.duplicateProfile(profile.id)}
-                            aria-label={`${t('card.duplicate')}: ${profile.name}`}
-                            title={t('card.duplicate')}
-                            data-testid={`profile-duplicate-${profile.id}`}
-                          >
-                            <Icon name="copy" size={15} />
-                          </button>
-                          <button
-                            type="button"
-                            className={cx(styles.iconButton, styles.iconButtonDanger)}
-                            onClick={() => setConfirmDeleteId(profile.id)}
-                            aria-label={`${t('card.delete')}: ${profile.name}`}
-                            title={t('card.delete')}
-                            data-testid={`profile-delete-${profile.id}`}
-                          >
-                            <Icon name="trash" size={15} />
-                          </button>
-                        </div>
-                        {confirmDeleteId === profile.id && (
-                          <div className={styles.deleteConfirm} role="group" aria-label={t('card.deleteConfirm')}>
-                            <span className={styles.deleteConfirmText}>{t('card.deleteConfirm')}</span>
-                            <span className={styles.deleteConfirmActions}>
-                              <button
-                                type="button"
-                                className={styles.dangerButton}
-                                onClick={() => {
-                                  props.deleteProfile(profile.id)
-                                  setConfirmDeleteId(null)
-                                }}
-                                data-testid={`profile-delete-confirm-${profile.id}`}
-                              >
-                                {t('card.deleteConfirmYes')}
-                              </button>
-                              <button type="button" className={styles.ghostButton} onClick={() => setConfirmDeleteId(null)}>
-                                {t('actions.cancel')}
-                              </button>
-                            </span>
-                          </div>
-                        )}
-                      </div>
-                    </article>
+                      profile={profile}
+                      actions={cardActions}
+                      isActive={activeProfileId === profile.id}
+                      isEditing={isEditing}
+                      renameEditor={renameEditor}
+                      isDeleteConfirmOpen={confirmDeleteId === profile.id}
+                      onStartRename={startRename}
+                      onDeleteConfirmChange={setConfirmDeleteId}
+                      Icon={Icon}
+                      t={t}
+                    />
                   )
                 })}
               </div>
@@ -1612,7 +1488,7 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
                     <RenameEditor
                       draft={renameDraft}
                       onDraftChange={setRenameDraft}
-                      onSubmit={() => commitRename(editingProfile.id)}
+                      onSubmit={() => commitRename(editingProfile.id, renameDraft)}
                       onCancel={cancelRename}
                       t={t}
                     />
@@ -1656,7 +1532,7 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
                     <button
                       type="button"
                       className={styles.ghostButton}
-                      onClick={() => startRename(editingProfile)}
+                      onClick={() => startRename(editingProfile.id, editingProfile.name)}
                     >
                       <Icon name="edit" size={14} />
                       <span>{t('inspector.rename')}</span>

@@ -561,6 +561,8 @@ export const DEFAULT_PERFORMANCE_CONFIG: PerformanceConfig = {
 export interface ThemeWorkspaceState {
   version: typeof WORKSPACE_VERSION
   activeProfileId: string | null
+  /** When true, render the neutral stock appearance without touching saved global defaults. */
+  stockMode?: boolean
   globalDefaults: VisualSettings
   profiles: ThemeProfile[]
   rotation: RotationConfig
@@ -570,6 +572,7 @@ export interface ThemeWorkspaceState {
 export const DEFAULT_WORKSPACE_STATE: ThemeWorkspaceState = {
   version: WORKSPACE_VERSION,
   activeProfileId: null,
+  stockMode: false,
   globalDefaults: {
     ...DEFAULT_VISUAL_SETTINGS,
     light: { ...DEFAULT_VISUAL_SETTINGS.light },
@@ -598,6 +601,7 @@ export interface ExportedThemeBundle {
   version: typeof WORKSPACE_VERSION
   exportedAt: string
   globalDefaults: VisualSettings
+  stockMode?: boolean
   rotation: RotationConfig
   performance: PerformanceConfig
   profiles: Array<{
@@ -660,6 +664,19 @@ function readBool(source: Record<string, unknown>, key: string, fallback: boolea
 function readStr(source: Record<string, unknown>, key: string, fallback: string): string {
   const val = source[key]
   return typeof val === 'string' ? val : fallback
+}
+
+/** Accept only absolute http(s) media URLs; anything else is discarded. */
+function sanitizeRemoteMediaUrl(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  if (trimmed === '') return ''
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? trimmed : ''
+  } catch {
+    return ''
+  }
 }
 
 export function sanitizeModePalette(raw: unknown): ModePalette {
@@ -827,13 +844,36 @@ export function sanitizeVisualOverrides(raw: unknown): VisualOverrides {
   return out
 }
 
+function sanitizeFallbackGradient(value: unknown): string {
+  if (typeof value !== 'string') return ''
+  const match = /^linear-gradient\(135deg,\s*(#[0-9a-f]{6})\s+0%,\s*(#[0-9a-f]{6})\s+(\d{1,3})%(?:,\s*(#[0-9a-f]{6})\s+100%)?\)$/i.exec(value.trim())
+  if (match === null) return ''
+  const middlePosition = Number(match[3])
+  const finalColor = match[4]
+  if (finalColor === undefined) {
+    if (middlePosition !== 100) return ''
+    return `linear-gradient(135deg, ${match[1]!.toLowerCase()} 0%, ${match[2]!.toLowerCase()} 100%)`
+  }
+  if (middlePosition < 1 || middlePosition > 99) return ''
+  return `linear-gradient(135deg, ${match[1]!.toLowerCase()} 0%, ${match[2]!.toLowerCase()} ${middlePosition}%, ${finalColor.toLowerCase()} 100%)`
+}
+
+function assertSupportedWorkspaceVersion(value: unknown): void {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return
+  const version = (value as Record<string, unknown>).version
+  if (version === undefined) return
+  if (typeof version !== 'number' || !Number.isInteger(version) || version < 1 || version > WORKSPACE_VERSION) {
+    throw new Error(`Unsupported workspace version: ${String(version)}`)
+  }
+}
+
 export function sanitizeMedia(raw: unknown): ThemeMedia {
   if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return { ...EMPTY_MEDIA }
   const src = raw as Record<string, unknown>
   return {
     kind: readEnum(src, 'kind', MEDIA_KINDS, 'none'),
     blobKey: readStr(src, 'blobKey', ''),
-    remoteUrl: readStr(src, 'remoteUrl', ''),
+    remoteUrl: sanitizeRemoteMediaUrl(src.remoteUrl),
     blurCacheKey: readStr(src, 'blurCacheKey', ''),
     posterKey: readStr(src, 'posterKey', ''),
     thumbKey: readStr(src, 'thumbKey', ''),
@@ -841,7 +881,7 @@ export function sanitizeMedia(raw: unknown): ThemeMedia {
     height: readNum(src, 'height', 0, 0, 32768),
     isDark: readBool(src, 'isDark', false),
     dominantAccent: normalizeHex(src.dominantAccent),
-    fallbackGradient: readStr(src, 'fallbackGradient', ''),
+    fallbackGradient: sanitizeFallbackGradient(src.fallbackGradient),
   }
 }
 
@@ -909,6 +949,7 @@ export function sanitizeWorkspaceState(raw: unknown): ThemeWorkspaceState {
     }
   }
   const src = raw as Record<string, unknown>
+  assertSupportedWorkspaceVersion(src)
   const seen = new Set<string>()
   const profiles: ThemeProfile[] = []
   if (Array.isArray(src.profiles)) {
@@ -925,6 +966,7 @@ export function sanitizeWorkspaceState(raw: unknown): ThemeWorkspaceState {
   return {
     version: WORKSPACE_VERSION,
     activeProfileId,
+    stockMode: readBool(src, 'stockMode', false),
     globalDefaults: sanitizeVisualSettings(src.globalDefaults),
     profiles,
     rotation: sanitizeRotationConfig(src.rotation),
@@ -1095,14 +1137,17 @@ export function promoteProfileToGlobal(
 
 /**
  * Resolve the concrete effective theme snapshot for rendering.
- * Applies `reducedEffects` (zeroing backdrop glass blur) and `codeAlphaFloor`
+ * Applies `reducedEffects` (zeroing wallpaper/glass blur and freezing motion) and `codeAlphaFloor`
  * (protecting code block legibility when glass or translucency is active).
  */
 export function resolveActiveSnapshot(state: ThemeWorkspaceState): ResolvedThemeSnapshot {
-  const active = state.activeProfileId !== null
+  const stockMode = state.stockMode === true
+  const active = !stockMode && state.activeProfileId !== null
     ? state.profiles.find((p) => p.id === state.activeProfileId) ?? null
     : null
-  const merged = mergeVisualSettings(state.globalDefaults, active?.overrides)
+  const merged = stockMode
+    ? mergeVisualSettings(STOCK_VISUAL_SETTINGS, undefined)
+    : mergeVisualSettings(state.globalDefaults, active?.overrides)
   const perf = state.performance
   const visuals: VisualSettings = {
     ...merged,
@@ -1110,6 +1155,7 @@ export function resolveActiveSnapshot(state: ThemeWorkspaceState): ResolvedTheme
     dark: { ...merged.dark },
   }
   if (perf.reducedEffects) {
+    visuals.backgroundBlur = 0
     visuals.glassBlur = 0
   }
   if (perf.codeAlphaFloor && (visuals.glassBlur > 0 || visuals.surfaceAlpha < 1 || visuals.codeAlpha < 1)) {
@@ -1118,7 +1164,7 @@ export function resolveActiveSnapshot(state: ThemeWorkspaceState): ResolvedTheme
       visuals.codeAlpha = CODE_ALPHA_FLOOR_VALUE
     }
   }
-  const media = active !== null ? active.media : EMPTY_MEDIA
+  const media = !stockMode && active !== null ? active.media : EMPTY_MEDIA
   return {
     visuals,
     media,
@@ -1134,6 +1180,7 @@ export function exportWorkspaceBundle(state: ThemeWorkspaceState): string {
     format: 'dsh-custom-theme-bundle',
     version: WORKSPACE_VERSION,
     exportedAt: new Date().toISOString(),
+    stockMode: state.stockMode === true,
     globalDefaults: state.globalDefaults,
     rotation: state.rotation,
     performance: state.performance,
@@ -1156,6 +1203,7 @@ export function exportWorkspaceBundle(state: ThemeWorkspaceState): string {
 /** Parse and validate an exported JSON theme bundle. */
 export function parseWorkspaceBundle(json: string): {
   globalDefaults: VisualSettings
+  stockMode?: boolean
   rotation?: RotationConfig
   performance?: PerformanceConfig
   profiles: ThemeProfile[]
@@ -1173,6 +1221,7 @@ export function parseWorkspaceBundle(json: string): {
   if (obj.format !== 'dsh-custom-theme-bundle') {
     throw new Error('Unrecognized theme bundle format')
   }
+  assertSupportedWorkspaceVersion(obj)
   const globalDefaults = sanitizeVisualSettings(obj.globalDefaults)
   const rotation = obj.rotation !== undefined ? sanitizeRotationConfig(obj.rotation) : undefined
   const performance = obj.performance !== undefined ? sanitizePerformanceConfig(obj.performance) : undefined
@@ -1182,7 +1231,7 @@ export function parseWorkspaceBundle(json: string): {
     for (const item of obj.profiles) {
       if (typeof item !== 'object' || item === null || Array.isArray(item)) continue
       const p = item as Record<string, unknown>
-      const remoteUrl = readStr(p, 'remoteUrl', '')
+      const remoteUrl = sanitizeRemoteMediaUrl(p.remoteUrl)
       const kind = remoteUrl !== '' ? readEnum(p, 'kind', MEDIA_KINDS, 'image') : 'none'
       profiles.push({
         id: typeof p.id === 'string' && p.id.trim() !== '' ? p.id.trim() : createProfileId(),
@@ -1197,11 +1246,11 @@ export function parseWorkspaceBundle(json: string): {
           remoteUrl,
           isDark: readBool(p, 'isDark', false),
           dominantAccent: normalizeHex(p.dominantAccent),
-          fallbackGradient: readStr(p, 'fallbackGradient', ''),
+          fallbackGradient: sanitizeFallbackGradient(p.fallbackGradient),
         },
         overrides: sanitizeVisualOverrides(p.overrides),
       })
     }
   }
-  return { globalDefaults, rotation, performance, profiles }
+  return { globalDefaults, stockMode: readBool(obj, 'stockMode', false), rotation, performance, profiles }
 }

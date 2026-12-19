@@ -19,19 +19,15 @@ import type { ClientContext } from '@deepseek-ai/dsh-client-runtime/client'
 // Type-only: pulls the ctx.theme Context merge (client bundle purity gate).
 import type {} from '@deepseek-ai/dsh-client-ui-theme/client'
 import {
-  DEFAULT_SCRIM_RANGE,
-  SCRIM_RANGE_MAX,
-  SCRIM_RANGE_MIN,
   SCRIM_REGIONS,
   SCRIM_REGION_FIELDS,
-  type AnchorPosition,
   type ResolvedThemeSnapshot,
-  type ScrimDirection,
   type ScrimRegion,
   type TilingMode,
   type VisualSettings,
 } from '../theme-schema.ts'
-import { isDarkColor, isHexColor, mixHex, withAlpha } from './color.ts'
+import { anchorToCssPosition, buildModalPopoverProjection, buildScrimGradient, type ModalPopoverProjection } from './applier-projection.ts'
+import { isDarkColor, isHexColor, withAlpha } from './color.ts'
 import { getBlob } from './media-db.ts'
 import {
   accentOnInk,
@@ -44,82 +40,17 @@ import {
   selectionColors,
 } from './tokens.ts'
 
+// Keep the applier's existing public helper exports stable for tests and callers.
+export { anchorToCssPosition, buildScrimGradient }
+
 /** Background layer element id (the stylesheet targets it). */
 export const BG_LAYER_ID = 'dsw-theme-bg'
 /** Stylesheet element id owned by this plugin. */
 export const STYLE_ID = 'dsw-theme-styles'
+const APPLIER_BY_DOCUMENT = new WeakMap<Document, ThemeApplier>()
 
 /** Host dark-mode gate: DSH marks both `<html>` / `<body>` depending on shell. */
 const DARK = ':is(html[data-ds-dark-theme], html[data-theme="dark"], body[data-ds-dark-theme], body[data-theme="dark"])'
-
-const ANCHOR_CSS_POSITION: Record<AnchorPosition, string> = {
-  'top-left': '0% 0%',
-  top: '50% 0%',
-  'top-right': '100% 0%',
-  left: '0% 50%',
-  center: '50% 50%',
-  right: '100% 50%',
-  'bottom-left': '0% 100%',
-  bottom: '50% 100%',
-  'bottom-right': '100% 100%',
-}
-
-/**
- * Map a nine-point focal anchor onto a CSS `background-position` /
- * `object-position` pair.
- */
-export function anchorToCssPosition(anchor: AnchorPosition): string {
-  return ANCHOR_CSS_POSITION[anchor] ?? ANCHOR_CSS_POSITION.center
-}
-
-/**
- * Build the directional readability scrim gradient used by
- * `scrimMode: 'gradient'`. Light mode uses a white veil (`255, 255, 255`) and
- * dark mode a near-black veil (`8, 10, 18`). `range` (`0`–`1`) is the fraction
- * of the viewport reached from the anchored edge: `0` yields `none`, `1` covers
- * the entire viewport evenly, and values in between hold full `alpha` for
- * `range²` before fading to clear at `range`. `uniform` always covers the full
- * viewport and ignores `range`. A zero or negative alpha always yields `none`.
- */
-export function buildScrimGradient(
-  direction: ScrimDirection,
-  alpha: number,
-  isDarkTint: boolean,
-  range = DEFAULT_SCRIM_RANGE,
-): string {
-  if (!(alpha > 0)) return 'none'
-  const clamped = Math.min(1, alpha)
-  const clampedRange = Number.isFinite(range)
-    ? Math.min(SCRIM_RANGE_MAX, Math.max(SCRIM_RANGE_MIN, range))
-    : DEFAULT_SCRIM_RANGE
-  const rgb = isDarkTint ? '8, 10, 18' : '255, 255, 255'
-  const solid = `rgba(${rgb}, ${clamped})`
-  const full = `linear-gradient(${solid} 0%, ${solid} 100%)`
-  if (direction === 'uniform') return full
-  if (clampedRange <= SCRIM_RANGE_MIN) return 'none'
-  if (clampedRange >= SCRIM_RANGE_MAX) return full
-  const clear = `rgba(${rgb}, 0)`
-  const covered = Math.round(clampedRange * 100)
-  if (covered <= 0) return 'none'
-  const solidEnd = Math.round(clampedRange * clampedRange * 100)
-  switch (direction) {
-    case 'left':
-      return `linear-gradient(to right, ${solid} 0%, ${solid} ${solidEnd}%, ${clear} ${covered}%)`
-    case 'right':
-      return `linear-gradient(to right, ${clear} ${100 - covered}%, ${solid} ${100 - solidEnd}%, ${solid} 100%)`
-    case 'top':
-      return `linear-gradient(to bottom, ${solid} 0%, ${solid} ${solidEnd}%, ${clear} ${covered}%)`
-    case 'bottom':
-      return `linear-gradient(to bottom, ${clear} ${100 - covered}%, ${solid} ${100 - solidEnd}%, ${solid} 100%)`
-    case 'vignette': {
-      const innerClear = 100 - covered
-      const outerSolid = 100 - solidEnd
-      return `radial-gradient(ellipse at center, ${clear} ${innerClear}%, ${solid} ${outerSolid}%)`
-    }
-    default:
-      return full
-  }
-}
 
 function roundTo(value: number, decimals: number): number {
   const factor = 10 ** decimals
@@ -1100,24 +1031,6 @@ html[data-dsw-chat-align] #root [class*="_widthHandle"] {
 }
 `
 
-/** Gate attributes the applier owns (removed on reset and dispose). */
-const OWNED_ATTRIBUTES = [
-  'data-dsw-has-bg',
-  'data-dsw-translucent-surface',
-  'data-dsw-translucent-modal',
-  'data-dsw-narrow-degrade',
-  'data-dsw-translucent-sidebar',
-  'data-dsw-translucent-input',
-  'data-dsw-bubble-ink-light',
-  'data-dsw-bubble-ink-dark',
-  'data-dsw-accent-ink-light',
-  'data-dsw-accent-ink-dark',
-  'data-dsw-chat-backdrop',
-  'data-dsw-chat-align',
-  'data-dsw-chat-width',
-  'data-dsw-glass-blur',
-] as const
-
 type MediaRole = 'live' | 'poster' | 'blur'
 type BlurBackdropMode = 'pre' | 'css' | 'none'
 
@@ -1174,16 +1087,45 @@ export class ThemeApplier {
   private removeOverrides: (() => void) | undefined
   private lastTokenInputKey = ''
   private lastTokensSignature = ''
+  /** Pure color projections for the current token inputs; avoids recomputing them on unrelated slider ticks. */
+  private derivedProjection: {
+    key: string
+    selection: ReturnType<typeof selectionColors>
+    bubbleInk: ReturnType<typeof bubbleInk>
+    bubbleInkFg: { light: string | null; dark: string | null }
+    accentInk: ReturnType<typeof accentOnInk>
+    primaryInk: ReturnType<typeof primaryButtonInk>
+    composerButtons: ReturnType<typeof composerButtonColors>
+    modalPopover: ModalPopoverProjection
+  } | undefined
   private readonly rootVarCache = new Map<string, string>()
   private readonly bodyVarCache = new Map<string, string>()
+  private readonly attrOwnership = new Map<Element, Map<string, { original: string | null; written: string | null }>>()
+  private readonly varOwnership = new Map<HTMLElement, Map<string, {
+    original: string
+    originalPriority: string
+    written: string
+    writtenPriority: string
+  }>>()
   private windowFocused = true
+  private reducedMotionQuery: MediaQueryList | undefined
   private disposed = false
+  /** Host theme preference this applier changed, kept only for conditional rollback. */
+  private forcedThemePreference: { original: string; applied: string } | undefined
 
   private scrimTracking = false
   private scrimResizeObserver: ResizeObserver | undefined
   private scrimMutationObserver: MutationObserver | undefined
   private scrimRaf = 0
   private readonly scrimObserved = new Set<Element>()
+  private scrimGeometryCache: {
+    rects: Record<ScrimRegion, ScrimBlockRect | null>
+    titlebarRect: ScrimBlockRect | null
+    targets: Element[]
+    measuredRegions: Set<ScrimRegion>
+    titlebarMeasured: boolean
+    contextKey: string
+  } | undefined
   private readonly scrimSignatures: Record<ScrimRegion, string> = {
     chat: '',
     panel: '',
@@ -1222,6 +1164,10 @@ export class ThemeApplier {
     this.refreshPlayback()
   }
 
+  private readonly onReducedMotionChange = (): void => {
+    this.refreshPlayback()
+  }
+
   private readonly onVideoError = (): void => {
     if (this.snapshot === undefined || this.snapshot.media.kind !== 'video') return
     this.videoFailed = true
@@ -1254,6 +1200,7 @@ export class ThemeApplier {
    * @param ctx - client context providing the theme service.
    */
   constructor(private readonly ctx: ClientContext) {
+    APPLIER_BY_DOCUMENT.get(document)?.dispose()
     this.style = document.createElement('style')
     this.style.id = STYLE_ID
     this.style.textContent = SHEET
@@ -1306,11 +1253,16 @@ export class ThemeApplier {
     document.body.prepend(this.layer)
 
     this.windowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true
+    if (typeof window.matchMedia === 'function') {
+      this.reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+      this.reducedMotionQuery.addEventListener?.('change', this.onReducedMotionChange)
+    }
     document.addEventListener('visibilitychange', this.onVisibilityChange)
     window.addEventListener('blur', this.onWindowBlur)
     window.addEventListener('focus', this.onWindowFocus)
     this.videoEl.addEventListener('error', this.onVideoError)
     this.videoEl.addEventListener('loadeddata', this.onVideoLoaded)
+    APPLIER_BY_DOCUMENT.set(document, this)
   }
 
   /**
@@ -1346,16 +1298,40 @@ export class ThemeApplier {
       return
     }
 
-    const root = document.documentElement
-    const body = document.body
     const { visuals, media, performance } = snapshot
     const isFlip = snapshot.hasMedia && media.isDark
+    const derivedKey = [
+      nextInputKey,
+      media.dominantAccent,
+      visuals.scrimMode,
+      visuals.scrim,
+      visuals.scrimChat,
+      visuals.chatBackdropAlpha,
+    ].join('|')
+    let derived = this.derivedProjection
+    if (derived === undefined || derived.key !== derivedKey) {
+      const ink = bubbleInk(snapshot)
+      derived = {
+        key: derivedKey,
+        selection: selectionColors(snapshot),
+        bubbleInk: ink,
+        bubbleInkFg: {
+          light: ink.light === null ? null : onInk(ink.light),
+          dark: ink.dark === null ? null : onInk(ink.dark),
+        },
+        accentInk: accentOnInk(snapshot),
+        primaryInk: primaryButtonInk(snapshot),
+        composerButtons: composerButtonColors(snapshot),
+        modalPopover: buildModalPopoverProjection(visuals, isFlip),
+      }
+      this.derivedProjection = derived
+    }
 
     // ── Gate attributes ────────────────────────────────────────────────────
-    root.toggleAttribute('data-dsw-has-bg', snapshot.hasMedia)
-    root.toggleAttribute('data-dsw-translucent-surface', visuals.surfaceAlpha < 1)
-    root.toggleAttribute('data-dsw-narrow-degrade', performance.narrowDegrade)
-    body.toggleAttribute('data-dsw-translucent-sidebar', visuals.sidebarAlpha < 1)
+    this.setRootAttr('data-dsw-has-bg', snapshot.hasMedia ? '' : null)
+    this.setRootAttr('data-dsw-translucent-surface', visuals.surfaceAlpha < 1 ? '' : null)
+    this.setRootAttr('data-dsw-narrow-degrade', performance.narrowDegrade ? '' : null)
+    this.setBodyAttr('data-dsw-translucent-sidebar', visuals.sidebarAlpha < 1 ? '' : null)
 
     // ── Background layer knobs ─────────────────────────────────────────────
     const tiling = TILING_CSS[visuals.tilingMode] ?? TILING_CSS.cover
@@ -1402,7 +1378,7 @@ export class ThemeApplier {
     const glassBlur = Number.isFinite(visuals.glassBlur) ? Math.max(0, visuals.glassBlur) : 0
     const glassFilter = glassBlur > 0 ? `blur(${glassBlur}px) saturate(150%)` : 'none'
     const narrowGlassFilter = glassBlur > 0 ? `blur(${Math.min(glassBlur, 8)}px) saturate(150%)` : 'none'
-    root.toggleAttribute('data-dsw-glass-blur', glassBlur > 0)
+    this.setRootAttr('data-dsw-glass-blur', glassBlur > 0 ? '' : null)
     this.setRootVar('--dsw-theme-glass-filter', glassFilter)
     this.setRootVar('--dsw-theme-glass-filter-narrow', narrowGlassFilter)
     this.setRootVar('--dsw-theme-glass-blur', `${glassBlur}px`)
@@ -1410,10 +1386,10 @@ export class ThemeApplier {
     this.setBodyVar('--dsw-menu-backdrop-filter', glassFilter)
 
     // ── Modal & popover surfaces (independent alpha, baked per mode) ───────
-    this.applyModalAndPopoverTokens(visuals, isFlip)
+    this.applyModalAndPopoverTokens(derived.modalPopover)
 
     // ── Selection, ink and composer scoping ────────────────────────────────
-    const sel = selectionColors(snapshot)
+    const sel = derived.selection
     this.setRootVar('--dsw-theme-selection-bg-light', sel.light.bg)
     this.setRootVar('--dsw-theme-selection-fg-light', sel.light.fg)
     this.setRootVar('--dsw-theme-selection-bg-dark', sel.dark.bg)
@@ -1423,28 +1399,24 @@ export class ThemeApplier {
     this.setRootVar('--dsw-theme-bubble-selection-bg-dark', sel.bubbleDark.bg)
     this.setRootVar('--dsw-theme-bubble-selection-fg-dark', sel.bubbleDark.fg)
 
-    const ink = bubbleInk(snapshot)
-    this.applyBubbleInk('light', ink.light)
-    this.applyBubbleInk('dark', ink.dark)
+    const ink = derived.bubbleInk
+    this.applyBubbleInk('light', ink.light, derived.bubbleInkFg.light)
+    this.applyBubbleInk('dark', ink.dark, derived.bubbleInkFg.dark)
 
-    const accentInk = accentOnInk(snapshot)
+    const accentInk = derived.accentInk
     this.applyAccentInk('light', accentInk.light)
     this.applyAccentInk('dark', accentInk.dark)
 
-    const primaryInk = primaryButtonInk(snapshot)
+    const primaryInk = derived.primaryInk
     this.setRootVar('--dsw-theme-primary-fill-ink-light', primaryInk.light.fill)
     this.setRootVar('--dsw-theme-primary-fill-ink-dark', primaryInk.dark.fill)
     this.setRootVar('--dsw-theme-primary-hover-ink-light', primaryInk.light.hover)
     this.setRootVar('--dsw-theme-primary-hover-ink-dark', primaryInk.dark.hover)
 
-    this.applyComposerButtons(snapshot)
+    this.applyComposerButtons(derived.composerButtons)
 
     // ── Color scheme binding (only touch the host theme when needed) ───────
-    const binding = visuals.colorSchemeBinding
-    if (binding === 'light' || binding === 'dark') {
-      const activeScheme = this.ctx.theme.getTheme?.()?.active.colorScheme
-      if (activeScheme !== binding) this.ctx.theme.setTheme?.(binding)
-    }
+    this.syncHostColorScheme(visuals.colorSchemeBinding)
 
     // ── Media layers ───────────────────────────────────────────────────────
     this.syncMedia()
@@ -1454,14 +1426,141 @@ export class ThemeApplier {
   private setRootVar(name: string, value: string): void {
     if (this.rootVarCache.get(name) === value) return
     this.rootVarCache.set(name, value)
-    document.documentElement.style.setProperty(name, value)
+    this.writeOwnedVar(document.documentElement, name, value)
   }
 
   /** Write a CSS custom property on `<body>` only when its value changed. */
   private setBodyVar(name: string, value: string): void {
     if (this.bodyVarCache.get(name) === value) return
     this.bodyVarCache.set(name, value)
-    document.body.style.setProperty(name, value)
+    this.writeOwnedVar(document.body, name, value)
+  }
+
+  /** Remove a root custom property only if this applier still owns its current value. */
+  private removeRootVar(name: string): void {
+    this.rootVarCache.delete(name)
+    this.removeOwnedVar(document.documentElement, name)
+  }
+
+  private setRootAttr(name: string, value: string | null): void {
+    this.writeOwnedAttribute(document.documentElement, name, value)
+  }
+
+  private setBodyAttr(name: string, value: string | null): void {
+    this.writeOwnedAttribute(document.body, name, value)
+  }
+
+  private writeOwnedAttribute(el: Element, name: string, value: string | null): void {
+    let map = this.attrOwnership.get(el)
+    if (map === undefined) {
+      map = new Map()
+      this.attrOwnership.set(el, map)
+    }
+    const current = el.getAttribute(name)
+    let entry = map.get(name)
+    if (value === null) {
+      if (entry === undefined || current !== entry.written) return
+      if (current !== null) el.removeAttribute(name)
+      entry.written = null
+      return
+    }
+    if (entry === undefined) {
+      entry = { original: current, written: current }
+      map.set(name, entry)
+    }
+    if (current !== value) el.setAttribute(name, value)
+    entry.written = value
+  }
+
+  private writeOwnedVar(el: HTMLElement, name: string, value: string): void {
+    let map = this.varOwnership.get(el)
+    if (map === undefined) {
+      map = new Map()
+      this.varOwnership.set(el, map)
+    }
+    const style = el.style
+    const current = style.getPropertyValue(name)
+    const priority = style.getPropertyPriority(name)
+    let entry = map.get(name)
+    if (entry === undefined) {
+      entry = { original: current, originalPriority: priority, written: current, writtenPriority: priority }
+      map.set(name, entry)
+    }
+    if (current !== value) style.setProperty(name, value)
+    entry.written = value
+    entry.writtenPriority = style.getPropertyPriority(name)
+  }
+
+  private removeOwnedVar(el: HTMLElement, name: string): void {
+    const entry = this.varOwnership.get(el)?.get(name)
+    if (entry === undefined) return
+    const style = el.style
+    if (
+      style.getPropertyValue(name) !== entry.written
+      || style.getPropertyPriority(name) !== entry.writtenPriority
+    ) return
+    if (entry.written !== '') style.removeProperty(name)
+    entry.written = ''
+    entry.writtenPriority = ''
+  }
+
+  /** Restore only DOM attributes and variables whose current value is still ours. */
+  private restoreOwnedDom(): void {
+    for (const [el, map] of this.attrOwnership) {
+      for (const [name, entry] of map) {
+        if (el.getAttribute(name) !== entry.written) continue
+        if (entry.original === null) el.removeAttribute(name)
+        else el.setAttribute(name, entry.original)
+      }
+    }
+    this.attrOwnership.clear()
+    for (const [el, map] of this.varOwnership) {
+      for (const [name, entry] of map) {
+        const style = el.style
+        if (
+          style.getPropertyValue(name) !== entry.written
+          || style.getPropertyPriority(name) !== entry.writtenPriority
+        ) continue
+        if (entry.original === '') style.removeProperty(name)
+        else style.setProperty(name, entry.original, entry.originalPriority)
+      }
+    }
+    this.varOwnership.clear()
+  }
+
+  /**
+   * Bind the host colour scheme only when it differs, remembering the original
+   * preference so dispose can restore it unless the user changed it meanwhile.
+   */
+  private syncHostColorScheme(binding: VisualSettings['colorSchemeBinding']): void {
+    if (binding === 'auto') {
+      this.restoreHostThemePreference()
+      return
+    }
+    const snapshot = this.ctx.theme.getTheme?.()
+    if (snapshot === undefined) return
+    if (this.forcedThemePreference !== undefined && snapshot.preference !== this.forcedThemePreference.applied) {
+      // Somebody else changed the preference; do not roll it back later.
+      this.forcedThemePreference = undefined
+    }
+    if (snapshot.active.colorScheme === binding) return
+    if (typeof this.ctx.theme.setTheme !== 'function') return
+    if (this.forcedThemePreference === undefined) {
+      this.forcedThemePreference = { original: snapshot.preference, applied: binding }
+    } else {
+      this.forcedThemePreference.applied = binding
+    }
+    this.ctx.theme.setTheme(binding)
+  }
+
+  /** Restore the host preference only if our forced value is still the active one. */
+  private restoreHostThemePreference(): void {
+    const forced = this.forcedThemePreference
+    if (forced === undefined) return
+    this.forcedThemePreference = undefined
+    const current = this.ctx.theme.getTheme?.()
+    if (current === undefined || current.preference !== forced.applied) return
+    this.ctx.theme.setTheme?.(forced.original)
   }
 
   /** Create one layout-aligned custom scrim block inside the background layer. */
@@ -1486,7 +1585,7 @@ export class ThemeApplier {
       return
     }
     if (!this.scrimTracking) this.startScrimTracking()
-    this.refreshScrimRegions()
+    this.refreshScrimRegions(false)
   }
 
   /** Begin observing viewport/DOM layout changes that move or resize text regions. */
@@ -1536,12 +1635,14 @@ export class ThemeApplier {
     this.scrimMutationObserver?.disconnect()
     this.scrimMutationObserver = undefined
     this.scrimObserved.clear()
+    this.scrimGeometryCache = undefined
     this.scrimTracking = false
   }
 
   /** Hide every custom scrim block and forget its last projected geometry. */
   private hideScrimBlocks(): void {
     for (const region of SCRIM_REGIONS) {
+      if (this.scrimSignatures[region] === 'hidden') continue
       const block = this.scrimBlocks[region]
       block.style.display = 'none'
       block.style.removeProperty('--dct-scrim-block-alpha')
@@ -1549,15 +1650,17 @@ export class ThemeApplier {
       block.style.removeProperty('top')
       block.style.removeProperty('width')
       block.style.removeProperty('height')
-      this.scrimSignatures[region] = ''
+      this.scrimSignatures[region] = 'hidden'
     }
-    this.titlebarScrimBlock.style.display = 'none'
-    this.titlebarScrimBlock.style.removeProperty('--dct-scrim-block-alpha')
-    this.titlebarScrimBlock.style.removeProperty('left')
-    this.titlebarScrimBlock.style.removeProperty('top')
-    this.titlebarScrimBlock.style.removeProperty('width')
-    this.titlebarScrimBlock.style.removeProperty('height')
-    this.titlebarScrimSignature = ''
+    if (this.titlebarScrimSignature !== 'hidden') {
+      this.titlebarScrimBlock.style.display = 'none'
+      this.titlebarScrimBlock.style.removeProperty('--dct-scrim-block-alpha')
+      this.titlebarScrimBlock.style.removeProperty('left')
+      this.titlebarScrimBlock.style.removeProperty('top')
+      this.titlebarScrimBlock.style.removeProperty('width')
+      this.titlebarScrimBlock.style.removeProperty('height')
+      this.titlebarScrimSignature = 'hidden'
+    }
   }
 
   /** Coalesce layout change notifications into one animation-frame refresh. */
@@ -1574,21 +1677,19 @@ export class ThemeApplier {
    * are skipped when neither the rect nor the alpha changed (chat streaming
    * mutates the tree frequently).
    */
-  private refreshScrimRegions(): void {
+  private refreshScrimRegions(forceMeasure = true): void {
     const snapshot = this.snapshot
     if (this.disposed || snapshot === undefined || snapshot.visuals.scrimMode !== 'region' || !snapshot.hasMedia) {
       return
     }
     const { visuals } = snapshot
-    const targets: Element[] = []
-    const rects: Record<ScrimRegion, ScrimBlockRect | null> = {
-      chat: null,
-      panel: null,
-      sidebar: null,
-      rightbar: null,
-      composer: null,
-      header: null,
-    }
+    const contextKey = [
+      window.innerWidth,
+      window.innerHeight,
+      document.documentElement.hasAttribute('data-fullscreen'),
+      document.documentElement.hasAttribute('data-windows-titlebar'),
+      document.documentElement.style.getPropertyValue('--dsh-windows-titlebar-height'),
+    ].join('|')
     const alphas: Record<ScrimRegion, number> = {
       chat: 0,
       panel: 0,
@@ -1600,18 +1701,46 @@ export class ThemeApplier {
     for (const region of SCRIM_REGIONS) {
       const alpha = clamp01(visuals[SCRIM_REGION_FIELDS[region]])
       alphas[region] = alpha
-      if (alpha > 0) {
-        const el = queryRegionElement(region)
-        if (el !== null) {
-          targets.push(el)
-          rects[region] = measureScrimRegion(region, el)
+    }
+    const headerAlpha = clamp01(visuals.scrimHeader)
+    let geometry = this.scrimGeometryCache
+    const missingRegionGeometry = geometry === undefined || geometry.contextKey !== contextKey || SCRIM_REGIONS.some(
+      (region) => alphas[region] > 0 && !geometry!.measuredRegions.has(region),
+    )
+    const needsTitlebarGeometry = headerAlpha > 0 && !(geometry?.titlebarMeasured ?? false)
+    if (forceMeasure || missingRegionGeometry || needsTitlebarGeometry) {
+      const targets: Element[] = []
+      const rects: Record<ScrimRegion, ScrimBlockRect | null> = {
+        chat: null,
+        panel: null,
+        sidebar: null,
+        rightbar: null,
+        composer: null,
+        header: null,
+      }
+      const measuredRegions = new Set<ScrimRegion>()
+      for (const region of SCRIM_REGIONS) {
+        if (alphas[region] <= 0) continue
+        measuredRegions.add(region)
+        const element = queryRegionElement(region)
+        if (element !== null) {
+          targets.push(element)
+          rects[region] = measureScrimRegion(region, element)
         }
       }
+      const titlebarRect = headerAlpha > 0 ? measureWindowsTitlebar() : null
+      snapAdjacentScrimRects(rects, titlebarRect)
+      geometry = {
+        rects,
+        titlebarRect,
+        targets,
+        measuredRegions,
+        titlebarMeasured: headerAlpha > 0,
+        contextKey,
+      }
+      this.scrimGeometryCache = geometry
     }
-    // Companion Windows custom titlebar strip driven by `scrimHeader`.
-    const headerAlpha = clamp01(visuals.scrimHeader)
-    const titlebarRect = headerAlpha > 0 ? measureWindowsTitlebar() : null
-    snapAdjacentScrimRects(rects, titlebarRect)
+    const { rects, titlebarRect, targets } = geometry!
 
     for (const region of SCRIM_REGIONS) {
       const alpha = alphas[region]
@@ -1621,6 +1750,10 @@ export class ThemeApplier {
         if (this.scrimSignatures[region] !== 'hidden') {
           block.style.display = 'none'
           block.style.removeProperty('--dct-scrim-block-alpha')
+          block.style.removeProperty('left')
+          block.style.removeProperty('top')
+          block.style.removeProperty('width')
+          block.style.removeProperty('height')
           this.scrimSignatures[region] = 'hidden'
         }
         continue
@@ -1639,6 +1772,10 @@ export class ThemeApplier {
       if (this.titlebarScrimSignature !== 'hidden') {
         this.titlebarScrimBlock.style.display = 'none'
         this.titlebarScrimBlock.style.removeProperty('--dct-scrim-block-alpha')
+        this.titlebarScrimBlock.style.removeProperty('left')
+        this.titlebarScrimBlock.style.removeProperty('top')
+        this.titlebarScrimBlock.style.removeProperty('width')
+        this.titlebarScrimBlock.style.removeProperty('height')
         this.titlebarScrimSignature = 'hidden'
       }
     } else {
@@ -1680,15 +1817,14 @@ export class ThemeApplier {
     bgLight: string,
     bgDark: string,
   ): void {
-    const root = document.documentElement
     const alpha = clamp01(visuals.chatBackdropAlpha)
     const active = hasMedia && alpha > 0
-    root.toggleAttribute('data-dsw-chat-backdrop', active)
+    this.setRootAttr('data-dsw-chat-backdrop', active ? '' : null)
     if (!active) {
-      root.style.removeProperty('--dsw-theme-chat-backdrop-light')
-      root.style.removeProperty('--dsw-theme-chat-backdrop-dark')
-      root.style.removeProperty('--dsw-theme-chat-backdrop-border-light')
-      root.style.removeProperty('--dsw-theme-chat-backdrop-border-dark')
+      this.removeRootVar('--dsw-theme-chat-backdrop-light')
+      this.removeRootVar('--dsw-theme-chat-backdrop-dark')
+      this.removeRootVar('--dsw-theme-chat-backdrop-border-light')
+      this.removeRootVar('--dsw-theme-chat-backdrop-border-dark')
       return
     }
     const fillLight = alpha >= 1 ? bgLight : withAlpha(bgLight, alpha)
@@ -1699,10 +1835,10 @@ export class ThemeApplier {
     const borderDark = isHexColor(bgDark) && isDarkColor(bgDark)
       ? `rgba(255, 255, 255, ${roundTo(0.08 * alpha, 3)})`
       : `rgba(15, 17, 21, ${roundTo(0.07 * alpha, 3)})`
-    root.style.setProperty('--dsw-theme-chat-backdrop-light', fillLight)
-    root.style.setProperty('--dsw-theme-chat-backdrop-dark', fillDark)
-    root.style.setProperty('--dsw-theme-chat-backdrop-border-light', borderLight)
-    root.style.setProperty('--dsw-theme-chat-backdrop-border-dark', borderDark)
+    this.setRootVar('--dsw-theme-chat-backdrop-light', fillLight)
+    this.setRootVar('--dsw-theme-chat-backdrop-dark', fillDark)
+    this.setRootVar('--dsw-theme-chat-backdrop-border-light', borderLight)
+    this.setRootVar('--dsw-theme-chat-backdrop-border-dark', borderDark)
   }
 
   /**
@@ -1716,9 +1852,9 @@ export class ThemeApplier {
     const prevWidth = root.style.getPropertyValue('--dsw-theme-chat-width-ratio')
 
     if (visuals.chatAlign === 'center') {
-      root.removeAttribute('data-dsw-chat-align')
+      this.setRootAttr('data-dsw-chat-align', null)
     } else {
-      root.setAttribute('data-dsw-chat-align', visuals.chatAlign)
+      this.setRootAttr('data-dsw-chat-align', visuals.chatAlign)
     }
 
     const widthRatio =
@@ -1726,11 +1862,11 @@ export class ThemeApplier {
         ? String(roundTo(visuals.chatMaxWidth / 100, 3))
         : ''
     if (widthRatio !== '') {
-      root.setAttribute('data-dsw-chat-width', '')
-      root.style.setProperty('--dsw-theme-chat-width-ratio', widthRatio)
+      this.setRootAttr('data-dsw-chat-width', '')
+      this.setRootVar('--dsw-theme-chat-width-ratio', widthRatio)
     } else {
-      root.removeAttribute('data-dsw-chat-width')
-      root.style.removeProperty('--dsw-theme-chat-width-ratio')
+      this.setRootAttr('data-dsw-chat-width', null)
+      this.removeRootVar('--dsw-theme-chat-width-ratio')
     }
 
     if (this.scrimTracking && (prevAlign !== visuals.chatAlign || prevWidth !== widthRatio)) {
@@ -1739,63 +1875,9 @@ export class ThemeApplier {
   }
 
   /** Bake modalAlpha-scoped dialog tokens and popoverAlpha-scoped menu tokens. */
-  private applyModalAndPopoverTokens(visuals: VisualSettings, isFlip: boolean): void {
-    const root = document.documentElement
-    const panelLight = visuals.light.panel
-    const panelDark = visuals.dark.panel
-
-    const baseL1Light = panelLight !== '' ? panelLight : (isFlip ? '#242426' : '#ffffff')
-    const baseL2Light = panelLight !== '' ? mixHex(panelLight, '#ffffff', 0.08) : (isFlip ? '#343437' : '#ffffff')
-    const baseL3Light = panelLight !== '' ? mixHex(panelLight, '#ffffff', 0.14) : (isFlip ? '#434347' : '#ffffff')
-    const baseOvLight = panelLight !== '' ? mixHex(panelLight, '#ffffff', 0.1) : (isFlip ? '#6e6e73' : '#e9ecf2')
-    const baseModLight = panelLight !== '' ? mixHex(panelLight, '#ffffff', 0.06) : (isFlip ? '#434347' : '#f5f6f7')
-    const baseNavActiveLight = panelLight !== '' ? mixHex(panelLight, '#151517', 0.1) : (isFlip ? '#43454a' : '#ebeef2')
-    const baseNavHoverLight = panelLight !== '' ? mixHex(panelLight, '#151517', 0.05) : (isFlip ? '#353638' : '#f1f3f5')
-
-    const baseL1Dark = panelDark !== '' ? panelDark : '#232324'
-    const baseL2Dark = panelDark !== '' ? mixHex(panelDark, '#151517', 0.08) : '#2c2c2e'
-    const baseL3Dark = panelDark !== '' ? mixHex(panelDark, '#151517', 0.14) : '#353638'
-    const baseOvDark = panelDark !== '' ? mixHex(panelDark, '#151517', 0.1) : '#61666b'
-    const baseModDark = panelDark !== '' ? mixHex(panelDark, '#151517', 0.06) : '#353638'
-    const baseNavActiveDark = panelDark !== '' ? mixHex(panelDark, '#ffffff', 0.1) : '#43454a'
-    const baseNavHoverDark = panelDark !== '' ? mixHex(panelDark, '#ffffff', 0.05) : '#2c2c2e'
-
-    const modalAlpha = clamp01(visuals.modalAlpha)
-    root.toggleAttribute('data-dsw-translucent-modal', modalAlpha < 1)
-    const bakeModal = (color: string, alpha: number): string => (alpha >= 1 ? color : withAlpha(color, alpha))
-
-    root.style.setProperty('--dsw-theme-modal-l1-light', bakeModal(baseL1Light, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-l1-dark', bakeModal(baseL1Dark, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-l2-light', bakeModal(baseL2Light, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-l2-dark', bakeModal(baseL2Dark, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-l3-light', bakeModal(baseL3Light, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-l3-dark', bakeModal(baseL3Dark, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-overlay-light', bakeModal(baseOvLight, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-overlay-dark', bakeModal(baseOvDark, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-mod-light', bakeModal(baseModLight, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-mod-dark', bakeModal(baseModDark, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-nav-active-light', bakeModal(baseNavActiveLight, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-nav-active-dark', bakeModal(baseNavActiveDark, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-nav-hover-light', bakeModal(baseNavHoverLight, modalAlpha))
-    root.style.setProperty('--dsw-theme-modal-nav-hover-dark', bakeModal(baseNavHoverDark, modalAlpha))
-
-    const popoverAlpha = clamp01(visuals.popoverAlpha)
-    const basePopoverHoverLight = panelLight !== ''
-      ? mixHex(panelLight, '#151517', 0.06)
-      : (isFlip ? '#525257' : '#f1f3f5')
-    const basePopoverHoverDark = panelDark !== '' ? mixHex(panelDark, '#ffffff', 0.12) : '#43454a'
-    const basePopoverModDark = panelDark !== '' ? mixHex(panelDark, '#ffffff', 0.08) : '#43454a'
-
-    root.style.setProperty('--dsw-theme-popover-l1-light', bakeModal(baseL1Light, popoverAlpha))
-    root.style.setProperty('--dsw-theme-popover-l1-dark', bakeModal(baseL1Dark, popoverAlpha))
-    root.style.setProperty('--dsw-theme-popover-l2-light', bakeModal(baseL2Light, popoverAlpha))
-    root.style.setProperty('--dsw-theme-popover-l2-dark', bakeModal(baseL2Dark, popoverAlpha))
-    root.style.setProperty('--dsw-theme-popover-l3-light', bakeModal(baseL3Light, popoverAlpha))
-    root.style.setProperty('--dsw-theme-popover-l3-dark', bakeModal(baseL3Dark, popoverAlpha))
-    root.style.setProperty('--dsw-theme-popover-mod-light', bakeModal(baseModLight, popoverAlpha))
-    root.style.setProperty('--dsw-theme-popover-mod-dark', bakeModal(basePopoverModDark, popoverAlpha))
-    root.style.setProperty('--dsw-theme-popover-hover-light', bakeModal(basePopoverHoverLight, popoverAlpha))
-    root.style.setProperty('--dsw-theme-popover-hover-dark', bakeModal(basePopoverHoverDark, popoverAlpha))
+  private applyModalAndPopoverTokens(projection: ModalPopoverProjection): void {
+    this.setRootAttr('data-dsw-translucent-modal', projection.translucent ? '' : null)
+    for (const [name, value] of projection.entries) this.setRootVar(name, value)
   }
 
   /**
@@ -1803,35 +1885,31 @@ export class ThemeApplier {
    * contrasting foreground counterpart) plus the gate attribute that arms the
    * scoped bubble rule.
    */
-  private applyBubbleInk(mode: 'light' | 'dark', hex: string | null): void {
-    const root = document.documentElement
-    const body = document.body
+  private applyBubbleInk(mode: 'light' | 'dark', hex: string | null, fgHex: string | null): void {
     const attr = `data-dsw-bubble-ink-${mode}`
     const variable = `--dsw-theme-bubble-ink-${mode}`
     const fgVariable = `--dsw-theme-bubble-ink-fg-${mode}`
     if (hex === null) {
-      body.removeAttribute(attr)
-      root.style.removeProperty(variable)
-      root.style.removeProperty(fgVariable)
+      this.setBodyAttr(attr, null)
+      this.removeRootVar(variable)
+      this.removeRootVar(fgVariable)
     } else {
-      body.setAttribute(attr, '')
-      root.style.setProperty(variable, hex)
-      root.style.setProperty(fgVariable, onInk(hex))
+      this.setBodyAttr(attr, '')
+      this.setRootVar(variable, hex)
+      this.setRootVar(fgVariable, fgHex ?? onInk(hex))
     }
   }
 
   /** Set or retract the per-mode ink used on accent-filled controls. */
   private applyAccentInk(mode: 'light' | 'dark', hex: string | null): void {
-    const root = document.documentElement
-    const body = document.body
     const attr = `data-dsw-accent-ink-${mode}`
     const variable = `--dsw-theme-accent-ink-${mode}`
     if (hex === null) {
-      body.removeAttribute(attr)
-      root.style.removeProperty(variable)
+      this.setBodyAttr(attr, null)
+      this.removeRootVar(variable)
     } else {
-      body.setAttribute(attr, '')
-      root.style.setProperty(variable, hex)
+      this.setBodyAttr(attr, '')
+      this.setRootVar(variable, hex)
     }
   }
 
@@ -1839,17 +1917,14 @@ export class ThemeApplier {
    * Scope inputAlpha-baked button tokens to the composer card and arm the
    * gate attribute only while `inputAlpha < 1`.
    */
-  private applyComposerButtons(snapshot: ResolvedThemeSnapshot): void {
-    const root = document.documentElement
-    const body = document.body
-    const btns = composerButtonColors(snapshot)
-    body.toggleAttribute('data-dsw-translucent-input', btns.active)
+  private applyComposerButtons(btns: ReturnType<typeof composerButtonColors>): void {
+    this.setBodyAttr('data-dsw-translucent-input', btns.active ? '' : null)
     for (const mode of ['light', 'dark'] as const) {
       const m = btns[mode]
-      root.style.setProperty(`--dsw-theme-composer-primary-fill-${mode}`, m.primaryFill)
-      root.style.setProperty(`--dsw-theme-composer-primary-hover-${mode}`, m.primaryHover)
-      root.style.setProperty(`--dsw-theme-composer-info-fill-${mode}`, m.infoFill)
-      root.style.setProperty(`--dsw-theme-composer-info-hover-${mode}`, m.infoHover)
+      this.setRootVar(`--dsw-theme-composer-primary-fill-${mode}`, m.primaryFill)
+      this.setRootVar(`--dsw-theme-composer-primary-hover-${mode}`, m.primaryHover)
+      this.setRootVar(`--dsw-theme-composer-info-fill-${mode}`, m.infoFill)
+      this.setRootVar(`--dsw-theme-composer-info-hover-${mode}`, m.infoHover)
     }
   }
 
@@ -1860,6 +1935,7 @@ export class ThemeApplier {
     const snapshot = this.snapshot
     if (snapshot === undefined) return false
     if (snapshot.performance.reducedEffects) return true
+    if (this.reducedMotionQuery?.matches === true) return true
     if (!snapshot.performance.pauseOnBlur) return false
     const hidden = typeof document !== 'undefined' && document.hidden === true
     return hidden || !this.windowFocused
@@ -1967,10 +2043,9 @@ export class ThemeApplier {
 
   /** Project the current media roles + pause state onto the DOM layers. */
   private renderMedia(): void {
-    const root = document.documentElement
     const snapshot = this.snapshot
     if (snapshot === undefined) {
-      root.style.setProperty('--dsw-theme-bg-image', 'none')
+      this.setRootVar('--dsw-theme-bg-image', 'none')
       this.layer.removeAttribute('data-dct-video')
       this.layer.removeAttribute('data-dct-tiling')
       this.hideBlurBackdrop()
@@ -1992,12 +2067,12 @@ export class ThemeApplier {
       imageUrl = liveUrl
     } else if (kind === 'animated-image') {
       if (paused && posterUrl !== undefined) imageUrl = posterUrl
-      else if (reduced) imageUrl = undefined
+      else if (reduced) imageUrl = posterUrl
       else imageUrl = liveUrl
     } else if (kind === 'video') {
       if (paused && posterUrl !== undefined) imageUrl = posterUrl
     }
-    root.style.setProperty('--dsw-theme-bg-image', imageUrl !== undefined ? cssUrl(imageUrl) : 'none')
+    this.setRootVar('--dsw-theme-bg-image', imageUrl !== undefined ? cssUrl(imageUrl) : 'none')
 
     // ── Video element ──────────────────────────────────────────────────────
     const wantVideo = kind === 'video' && !reduced && !this.videoFailed && liveUrl !== undefined
@@ -2095,16 +2170,11 @@ export class ThemeApplier {
 
   /** Remove every gate attribute and `--dsw-theme-*` variable this applier owns. */
   private resetDocumentState(): void {
-    const root = document.documentElement
-    const body = document.body
-    for (const attr of OWNED_ATTRIBUTES) {
-      root.removeAttribute(attr)
-      body.removeAttribute(attr)
-    }
-    removeThemeVariables(root.style)
-    removeThemeVariables(body.style)
+    this.restoreHostThemePreference()
+    this.restoreOwnedDom()
     this.rootVarCache.clear()
     this.bodyVarCache.clear()
+    this.derivedProjection = undefined
     this.layer.removeAttribute('data-dct-video')
     this.layer.removeAttribute('data-dct-tiling')
     this.stopScrimTracking()
@@ -2114,24 +2184,7 @@ export class ThemeApplier {
 
   /** Remove every `data-dsw-*` attribute and `--dsw-theme-*` / host glass var. */
   private clearDocumentState(): void {
-    for (const el of [document.documentElement, document.body]) {
-      for (const attr of [...el.attributes]) {
-        if (attr.name.startsWith('data-dsw-')) el.removeAttribute(attr.name)
-      }
-      const style = el.style
-      const names: string[] = []
-      for (let i = 0; i < style.length; i += 1) {
-        const name = style.item(i)
-        if (
-          name.startsWith('--dsw-theme-')
-          || name === '--dsw-mask-blur'
-          || name === '--dsw-menu-backdrop-filter'
-        ) {
-          names.push(name)
-        }
-      }
-      for (const name of names) style.removeProperty(name)
-    }
+    this.restoreOwnedDom()
   }
 
   /**
@@ -2140,11 +2193,15 @@ export class ThemeApplier {
    * DSH completely.
    */
   dispose(): void {
+    if (this.disposed) return
     this.disposed = true
+    if (APPLIER_BY_DOCUMENT.get(document) === this) APPLIER_BY_DOCUMENT.delete(document)
     this.mediaGeneration += 1
+    this.restoreHostThemePreference()
     document.removeEventListener('visibilitychange', this.onVisibilityChange)
     window.removeEventListener('blur', this.onWindowBlur)
     window.removeEventListener('focus', this.onWindowFocus)
+    this.reducedMotionQuery?.removeEventListener?.('change', this.onReducedMotionChange)
     this.videoEl.removeEventListener('error', this.onVideoError)
     this.videoEl.removeEventListener('loadeddata', this.onVideoLoaded)
     this.stopScrimTracking()
@@ -2155,6 +2212,7 @@ export class ThemeApplier {
     this.lastTokensSignature = ''
     this.rootVarCache.clear()
     this.bodyVarCache.clear()
+    this.derivedProjection = undefined
 
     this.requested.live = ''
     this.requested.poster = ''
@@ -2172,20 +2230,4 @@ export class ThemeApplier {
     this.layer.remove()
     this.clearDocumentState()
   }
-}
-
-/** Remove every `--dsw-theme-*` and host glass variable from one inline style. */
-function removeThemeVariables(style: CSSStyleDeclaration): void {
-  const names: string[] = []
-  for (let i = 0; i < style.length; i += 1) {
-    const name = style.item(i)
-    if (
-      name.startsWith('--dsw-theme-')
-      || name === '--dsw-mask-blur'
-      || name === '--dsw-menu-backdrop-filter'
-    ) {
-      names.push(name)
-    }
-  }
-  for (const name of names) style.removeProperty(name)
 }

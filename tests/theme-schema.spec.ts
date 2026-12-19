@@ -18,6 +18,7 @@ import {
   SCRIM_RANGE_MAX,
   SCRIM_RANGE_MIN,
   STOCK_VISUAL_SETTINGS,
+  WORKSPACE_VERSION,
   clearModeRoleOverride,
   clearScalarOverride,
   collectProfileBlobKeys,
@@ -33,6 +34,7 @@ import {
   parseWorkspaceBundle,
   promoteProfileToGlobal,
   resolveActiveSnapshot,
+  sanitizeMedia,
   sanitizeWorkspaceState,
   type ThemeProfile,
   type ThemeWorkspaceState,
@@ -58,6 +60,26 @@ describe('theme-schema', () => {
     expect(normalizeHex('  #4176E6 ')).toBe('#4176e6')
     expect(normalizeHex('not-a-color')).toBe('')
     expect(normalizeHex(123)).toBe('')
+  })
+
+  it('protects unsupported workspace versions and sanitizes CSS-bearing media fields', () => {
+    expect(() => sanitizeWorkspaceState({ version: WORKSPACE_VERSION + 1 })).toThrow(/Unsupported workspace version/i)
+    const media = sanitizeMedia({
+      kind: 'image',
+      remoteUrl: 'javascript:alert(1)',
+      fallbackGradient: 'url(https://attacker.invalid/track)',
+    })
+    expect(media.remoteUrl).toBe('')
+    expect(media.fallbackGradient).toBe('')
+  })
+
+  it('rejects future bundle versions instead of silently importing defaults', () => {
+    const bundle = JSON.parse(exportWorkspaceBundle({
+      ...DEFAULT_WORKSPACE_STATE,
+      profiles: createBuiltinStarterProfiles(),
+    })) as Record<string, unknown>
+    bundle.version = WORKSPACE_VERSION + 1
+    expect(() => parseWorkspaceBundle(JSON.stringify(bundle))).toThrow(/Unsupported workspace version/i)
   })
 
   it('sanitizes corrupt and out-of-range workspace payloads cleanly', () => {
@@ -146,6 +168,7 @@ describe('theme-schema', () => {
       overrides: {
         surfaceAlpha: 0.2,
         codeAlpha: 0.15,
+        backgroundBlur: 18,
         glassBlur: 14,
       },
     })
@@ -162,6 +185,7 @@ describe('theme-schema', () => {
 
     const resolved = resolveActiveSnapshot(state)
     expect(resolved.hasMedia).toBe(true)
+    expect(resolved.visuals.backgroundBlur).toBe(0)
     expect(resolved.visuals.glassBlur).toBe(0)
     expect(resolved.visuals.codeAlpha).toBe(CODE_ALPHA_FLOOR_VALUE)
   })
@@ -219,6 +243,30 @@ describe('theme-schema', () => {
 
     expect(() => parseWorkspaceBundle('{invalid')).toThrow()
     expect(() => parseWorkspaceBundle('{"format":"other"}')).toThrow()
+  })
+
+  it('drops non-http(s) remote media URLs during bundle import and state sanitization', () => {
+    const bundle = JSON.stringify({
+      format: 'dsh-custom-theme-bundle',
+      version: 1,
+      profiles: [
+        { id: 'bad-js', name: 'Bad JS', remoteUrl: 'javascript:alert(1)', kind: 'image' },
+        { id: 'bad-data', name: 'Bad data', remoteUrl: 'data:text/html,<script>alert(1)</script>', kind: 'image' },
+        { id: 'good', name: 'Good', remoteUrl: ' https://example.com/a.png ', kind: 'image' },
+      ],
+    })
+    const imported = parseWorkspaceBundle(bundle)
+    expect(imported.profiles[0]!.media).toMatchObject({ remoteUrl: '', kind: 'none' })
+    expect(imported.profiles[1]!.media).toMatchObject({ remoteUrl: '', kind: 'none' })
+    expect(imported.profiles[2]!.media).toMatchObject({ remoteUrl: 'https://example.com/a.png', kind: 'image' })
+
+    const state = sanitizeWorkspaceState({
+      ...DEFAULT_WORKSPACE_STATE,
+      profiles: [
+        { ...makeProfile(), media: { ...EMPTY_MEDIA, kind: 'image', remoteUrl: 'file:///C:/wallpaper.png' } },
+      ],
+    })
+    expect(state.profiles[0]!.media.remoteUrl).toBe('')
   })
 
   it('ships curated initial global defaults distinct from neutral stock settings', () => {

@@ -54,6 +54,7 @@ export function createDefaultWorkspace(
   return {
     version: WORKSPACE_VERSION,
     activeProfileId: DEFAULT_WALLPAPER_PROFILE_ID,
+    stockMode: false,
     globalDefaults: {
       ...DEFAULT_VISUAL_SETTINGS,
       light: { ...DEFAULT_VISUAL_SETTINGS.light },
@@ -92,16 +93,17 @@ export interface ThemeStudioActions {
   resetAllProfileOverrides(profileId: string): void
   promoteToGlobal(profileId: string): void
   importFiles(files: FileList | File[]): Promise<void>
+  cancelImport(): void
   importUrl(url: string): Promise<void>
   createBlankProfile(): void
   replaceProfileMedia(profileId: string, file: File): Promise<void>
   clearProfileMedia(profileId: string): void
-  renameProfile(profileId: string, name: string): void
+  renameProfile(profileId: string, name: string): boolean
   toggleFavorite(profileId: string): void
   toggleInRotation(profileId: string): void
   setAllInRotation(inRotation: boolean): void
   duplicateProfile(profileId: string): void
-  deleteProfile(profileId: string): void
+  deleteProfile(profileId: string): boolean
   updateRotation(patch: Partial<RotationConfig>): void
   rotateNow(direction?: 'next' | 'prev'): void
   updatePerformance(patch: Partial<PerformanceConfig>): void

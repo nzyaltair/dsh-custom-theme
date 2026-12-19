@@ -51,6 +51,8 @@ const mocks = vi.hoisted(() => ({
   ensureBlurCacheForMedia: vi.fn(),
   importLocalMediaFile: vi.fn(),
   importRemoteMediaUrl: vi.fn(),
+  deleteBlobs: vi.fn(),
+  getBlob: vi.fn(),
 }))
 
 vi.mock('../src/client/applier.ts', () => {
@@ -91,6 +93,15 @@ vi.mock('../src/client/media-pipeline.ts', async (importOriginal) => {
       mocks.importLocalMediaFile(...args),
     importRemoteMediaUrl: (...args: Parameters<typeof actual.importRemoteMediaUrl>) =>
       mocks.importRemoteMediaUrl(...args),
+  }
+})
+
+vi.mock('../src/client/media-db.ts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/client/media-db.ts')>()
+  return {
+    ...actual,
+    deleteBlobs: mocks.deleteBlobs,
+    getBlob: mocks.getBlob,
   }
 })
 
@@ -273,6 +284,25 @@ function setupStudio(partial: Partial<ThemeWorkspaceState> = {}): { harness: Har
   return { harness, mounted }
 }
 
+function makeBenchmarkProfile(index: number): ThemeProfile {
+  const n = String(index).padStart(4, '0')
+  return makeProfile(`bench-${n}`, `Theme ${n}`, {
+    favorite: index % 5 === 0,
+    inRotation: index % 3 === 0,
+    overrides: index % 4 === 0 ? { surfaceAlpha: 0.8 } : {},
+  })
+}
+
+function percentile(values: number[], p: number): number {
+  const sorted = [...values].sort((a, b) => a - b)
+  return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * p) - 1)] ?? 0
+}
+
+function studioPerformanceBenchmarkEnabled(): boolean {
+  const processLike = (globalThis as { process?: { env?: Record<string, string | undefined> } }).process
+  return processLike?.env?.DSH_PERF === '1'
+}
+
 function latestSnapshot(): ResolvedThemeSnapshot {
   const applier = mocks.appliers.at(-1)
   if (applier === undefined) throw new Error('ThemeApplier was not constructed')
@@ -291,6 +321,10 @@ beforeEach(() => {
   mocks.ensureBlurCacheForMedia.mockImplementation(async (media: ThemeMedia) => media)
   mocks.importLocalMediaFile.mockReset()
   mocks.importRemoteMediaUrl.mockReset()
+  mocks.deleteBlobs.mockReset()
+  mocks.deleteBlobs.mockResolvedValue(undefined)
+  mocks.getBlob.mockReset()
+  mocks.getBlob.mockResolvedValue(null)
   harnesses = []
   document.body.innerHTML = ''
   document.body.removeAttribute('data-dsw-sliding')
@@ -521,9 +555,317 @@ describe('ThemeStudioPage editing targets', () => {
   })
 })
 
+// ── Data safety, stock appearance and async media operations ───────────────
+
+function preparedMedia(blobKey: string) {
+  return {
+    media: { ...EMPTY_MEDIA, kind: 'image' as const, blobKey },
+    recommendedOverrides: {},
+    suggestedName: blobKey,
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason?: unknown) => void
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res
+    reject = rej
+  })
+  return { promise, resolve, reject }
+}
+
+describe('data safety and stock appearance', () => {
+  it('does not sweep media blobs at startup, even when stored configuration is corrupt', () => {
+    window.localStorage.setItem(STORAGE_KEY, '{not-valid-json')
+    const harness = createHarness()
+    harnesses.push(harness)
+    apply(harness.ctx)
+    expect(mocks.deleteBlobs).not.toHaveBeenCalled()
+  })
+
+  it('does not overwrite unreadable persisted settings until the user resets or imports data', () => {
+    window.localStorage.setItem(STORAGE_KEY, '{broken json')
+    const harness = createHarness()
+    harnesses.push(harness)
+    apply(harness.ctx)
+    const mounted = mountStudio(harness)
+    act(() => mounted.actions.setGlobalScalar('surfaceAlpha', 0.42))
+    act(() => window.dispatchEvent(new Event('beforeunload')))
+    expect(window.localStorage.getItem(STORAGE_KEY)).toBe('{broken json')
+    expect(mounted.instance.getSnapshot().statusMessage).toBe(en['error.storageReadOnly'])
+
+    act(() => mounted.actions.resetWorkspace())
+    act(() => mounted.actions.setGlobalScalar('surfaceAlpha', 0.42))
+    act(() => window.dispatchEvent(new Event('beforeunload')))
+    expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY)!).globalDefaults.surfaceAlpha).toBe(0.42)
+  })
+
+  it('keeps old media and in-memory state when configuration cannot be persisted', () => {
+    const { mounted } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora', { media: { ...EMPTY_MEDIA, kind: 'image', blobKey: 'old-key' } })],
+      activeProfileId: 'p1',
+    })
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError')
+    })
+    act(() => mounted.actions.clearProfileMedia('p1'))
+    expect(mocks.deleteBlobs).not.toHaveBeenCalled()
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.media.blobKey).toBe('old-key')
+    expect(mounted.instance.getSnapshot().statusMessage).toBe(en['error.storageFull'])
+    setItem.mockRestore()
+  })
+
+  it('keeps delete confirmation open and media referenced when profile deletion cannot be saved', () => {
+    const { mounted } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora', { media: { ...EMPTY_MEDIA, kind: 'image', blobKey: 'old-key' } })],
+    })
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError')
+    })
+    fireEvent.click(screen.getByTestId('profile-delete-p1'))
+    fireEvent.click(screen.getByTestId('profile-delete-confirm-p1'))
+    expect(mounted.instance.getSnapshot().workspace.profiles.map((profile) => profile.id)).toEqual(['p1'])
+    expect(mocks.deleteBlobs).not.toHaveBeenCalledWith(['old-key'])
+    expect(screen.getByTestId('profile-delete-confirm-p1')).toBeTruthy()
+    setItem.mockRestore()
+  })
+
+  it('rejects duplicate theme names case-insensitively without changing either profile', () => {
+    const { mounted } = setupStudio({ profiles: [makeProfile('p1', 'Aurora'), makeProfile('p2', 'Nebula')] })
+    expect(mounted.actions.renameProfile('p1', 'nebula')).toBe(false)
+    expect(mounted.instance.getSnapshot().workspace.profiles.map((profile) => profile.name)).toEqual(['Aurora', 'Nebula'])
+    expect(mounted.instance.getSnapshot().statusMessage).toBe(en['error.duplicateName'])
+  })
+
+  it('discards freshly prepared media when saving a replacement fails', async () => {
+    const { mounted } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora', { media: { ...EMPTY_MEDIA, kind: 'image', blobKey: 'old-key' } })],
+      activeProfileId: 'p1',
+    })
+    mocks.importLocalMediaFile.mockResolvedValue(preparedMedia('new-key'))
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError')
+    })
+    await act(async () => {
+      await mounted.actions.replaceProfileMedia('p1', new File(['x'], 'new.png', { type: 'image/png' }))
+    })
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.media.blobKey).toBe('old-key')
+    expect(mocks.deleteBlobs).toHaveBeenCalledWith(['new-key'])
+    expect(mocks.deleteBlobs).not.toHaveBeenCalledWith(['old-key'])
+    setItem.mockRestore()
+  })
+
+  it('falls back from a missing thumbnail blob to the poster blob', async () => {
+    const createDescriptor = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
+    const revokeDescriptor = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+    const createUrl = vi.fn(() => 'blob:poster-preview')
+    const revokeUrl = vi.fn()
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createUrl })
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeUrl })
+    mocks.getBlob.mockImplementation(async (key: string) => key === 'poster-key' ? new Blob(['poster']) : null)
+    const { mounted } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora', {
+        media: { ...EMPTY_MEDIA, kind: 'image', blobKey: 'source-key', thumbKey: 'missing-thumb', posterKey: 'poster-key' },
+      })],
+    })
+    try {
+      await waitFor(() => {
+        const image = screen.getByTestId('profile-card-p1').querySelector('img')
+        expect(image?.getAttribute('src')).toBe('blob:poster-preview')
+      })
+      expect(mocks.getBlob.mock.calls.map(([key]) => key)).toEqual(['missing-thumb', 'poster-key'])
+      mounted.view.unmount()
+      expect(revokeUrl).toHaveBeenCalledWith('blob:poster-preview')
+    } finally {
+      if (createDescriptor === undefined) Reflect.deleteProperty(URL, 'createObjectURL')
+      else Object.defineProperty(URL, 'createObjectURL', createDescriptor)
+      if (revokeDescriptor === undefined) Reflect.deleteProperty(URL, 'revokeObjectURL')
+      else Object.defineProperty(URL, 'revokeObjectURL', revokeDescriptor)
+    }
+  })
+
+  it('ignores a late replacement result after a newer replacement has been committed', async () => {
+    const { mounted } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora', { media: { ...EMPTY_MEDIA, kind: 'image', blobKey: 'old-key' } })],
+      activeProfileId: 'p1',
+    })
+    const first = deferred<ReturnType<typeof preparedMedia>>()
+    const second = deferred<ReturnType<typeof preparedMedia>>()
+    mocks.importLocalMediaFile.mockImplementationOnce(() => first.promise).mockImplementationOnce(() => second.promise)
+    const firstOp = mounted.actions.replaceProfileMedia('p1', new File(['a'], 'first.png', { type: 'image/png' }))
+    const secondOp = mounted.actions.replaceProfileMedia('p1', new File(['b'], 'second.png', { type: 'image/png' }))
+    await act(async () => {
+      second.resolve(preparedMedia('new-2'))
+      await secondOp
+      first.resolve(preparedMedia('new-1'))
+      await firstOp
+    })
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.media.blobKey).toBe('new-2')
+    expect(mocks.deleteBlobs).toHaveBeenCalledWith(['new-1'])
+    expect(mocks.deleteBlobs).not.toHaveBeenCalledWith(['new-2'])
+  })
+
+  it('discards a media replacement that finishes after the same profile is cleared', async () => {
+    const { mounted } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora', { media: { ...EMPTY_MEDIA, kind: 'image', blobKey: 'old-key' } })],
+      activeProfileId: 'p1',
+    })
+    const pending = deferred<ReturnType<typeof preparedMedia>>()
+    mocks.importLocalMediaFile.mockReturnValueOnce(pending.promise)
+    const operation = mounted.actions.replaceProfileMedia('p1', new File(['x'], 'late.png', { type: 'image/png' }))
+    act(() => mounted.actions.clearProfileMedia('p1'))
+    pending.resolve(preparedMedia('late-key'))
+    await act(async () => operation)
+
+    expect(mounted.instance.getSnapshot().workspace.profiles[0]!.media.kind).toBe('none')
+    expect(mocks.deleteBlobs).toHaveBeenCalledWith(['old-key'])
+    expect(mocks.deleteBlobs).toHaveBeenCalledWith(['late-key'])
+  })
+
+  it('discards a media import that finishes after the user cancels the batch', async () => {
+    const { mounted } = setupStudio()
+    const pending = deferred<ReturnType<typeof preparedMedia>>()
+    mocks.importLocalMediaFile.mockReturnValueOnce(pending.promise)
+    const operation = mounted.actions.importFiles([new File(['x'], 'cancelled.png', { type: 'image/png' })])
+    act(() => mounted.actions.cancelImport())
+    pending.resolve(preparedMedia('cancelled-key'))
+    await act(async () => operation)
+    expect(mounted.instance.getSnapshot().workspace.profiles).toHaveLength(0)
+    expect(mocks.deleteBlobs).toHaveBeenCalledWith(['cancelled-key'])
+    expect(mounted.instance.getSnapshot().statusMessage).toBe(en['library.importCancelled'])
+  })
+
+  it('applies the stock appearance without overwriting saved global defaults', () => {
+    const { mounted } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora')],
+      activeProfileId: 'p1',
+    })
+    const savedGlobal = mounted.instance.getSnapshot().workspace.globalDefaults
+    act(() => mounted.actions.applyStockDefault())
+    let workspace = mounted.instance.getSnapshot().workspace
+    expect(workspace.stockMode).toBe(true)
+    expect(workspace.activeProfileId).toBeNull()
+    expect(workspace.globalDefaults).toEqual(savedGlobal)
+    expect(latestSnapshot().visuals.surfaceAlpha).toBe(1)
+    expect(latestSnapshot().hasMedia).toBe(false)
+
+    act(() => mounted.actions.setGlobalScalar('surfaceAlpha', 0.42))
+    workspace = mounted.instance.getSnapshot().workspace
+    expect(workspace.stockMode).toBe(false)
+    expect(workspace.globalDefaults.surfaceAlpha).toBe(0.42)
+    expect(latestSnapshot().visuals.surfaceAlpha).toBe(0.42)
+  })
+
+  it('revokes an exported configuration URL when the studio unmounts', () => {
+    const createDescriptor = Object.getOwnPropertyDescriptor(URL, 'createObjectURL')
+    const revokeDescriptor = Object.getOwnPropertyDescriptor(URL, 'revokeObjectURL')
+    const createUrl = vi.fn(() => 'blob:theme-export')
+    const revokeUrl = vi.fn()
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined)
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createUrl })
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: revokeUrl })
+    const { mounted } = setupStudio()
+    try {
+      fireEvent.click(screen.getByTestId('export-button'))
+      expect(createUrl).toHaveBeenCalledTimes(1)
+      mounted.view.unmount()
+      expect(revokeUrl).toHaveBeenCalledWith('blob:theme-export')
+    } finally {
+      click.mockRestore()
+      if (createDescriptor === undefined) Reflect.deleteProperty(URL, 'createObjectURL')
+      else Object.defineProperty(URL, 'createObjectURL', createDescriptor)
+      if (revokeDescriptor === undefined) Reflect.deleteProperty(URL, 'revokeObjectURL')
+      else Object.defineProperty(URL, 'revokeObjectURL', revokeDescriptor)
+    }
+  })
+
+  it('keeps the editing target on the current profile when a commit cannot be persisted', () => {
+    const { mounted } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora'), makeProfile('p2', 'Nebula')],
+      activeProfileId: 'p1',
+    })
+    act(() => mounted.actions.selectProfile('p1'))
+    expect(mounted.instance.getSnapshot().editingTarget).toBe('p1')
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError')
+    })
+    act(() => mounted.actions.selectProfile('p2'))
+    expect(mounted.instance.getSnapshot().workspace.activeProfileId).toBe('p1')
+    expect(mounted.instance.getSnapshot().editingTarget).toBe('p1')
+
+    act(() => mounted.actions.deleteProfile('p1'))
+    expect(mounted.instance.getSnapshot().workspace.profiles.map((profile) => profile.id)).toEqual(['p1', 'p2'])
+    expect(mounted.instance.getSnapshot().editingTarget).toBe('p1')
+
+    act(() => mounted.actions.applyStockDefault())
+    expect(mounted.instance.getSnapshot().workspace.stockMode).toBe(false)
+    expect(mounted.instance.getSnapshot().editingTarget).toBe('p1')
+    expect(mounted.instance.getSnapshot().statusMessage).toBe(en['error.storageFull'])
+    setItem.mockRestore()
+  })
+})
+
+describe('performance baselines (opt-in)', () => {
+  it.skipIf(!studioPerformanceBenchmarkEnabled())('measures 100/500-card mount and slider-like update costs', () => {
+    const results: Array<Record<string, number>> = []
+    for (const count of [100, 500]) {
+      const profiles = Array.from({ length: count }, (_, index) => makeBenchmarkProfile(index))
+      const start = performance.now()
+      const { mounted } = setupStudio({ profiles, activeProfileId: profiles[0]!.id })
+      const mountMs = performance.now() - start
+      const updates: number[] = []
+      for (let i = 0; i < 24; i += 1) {
+        const before = performance.now()
+        act(() => mounted.actions.setGlobalScalar('surfaceAlpha', 0.2 + ((i % 8) / 10)))
+        updates.push(performance.now() - before)
+      }
+      const cardCount = mounted.view.container.querySelectorAll('[data-testid^="profile-card-"]').length
+      results.push({
+        profileCount: count,
+        cardCount,
+        mountMs: Number(mountMs.toFixed(2)),
+        updateMedianMs: Number(percentile(updates, 0.5).toFixed(2)),
+        updateP95Ms: Number(percentile(updates, 0.95).toFixed(2)),
+      })
+      mounted.view.unmount()
+      activeStoreInstance = null
+    }
+    console.info('DSH_PERF_BASELINE', JSON.stringify({ environment: 'vitest/jsdom', results }))
+    expect(results.map((row) => row.cardCount)).toEqual([100, 500])
+  }, 30_000)
+})
+
 // ── Rotation pool controls ──────────────────────────────────────────────────
 
 describe('rotation pool controls', () => {
+  it('keeps a slider gesture on its original profile across scheduled rotation', () => {
+    const { mounted } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora', { inRotation: true }), makeProfile('p2', 'Nebula', { inRotation: true })],
+      activeProfileId: 'p1',
+      rotation: { enabled: true, intervalMinutes: 5, order: 'sequential', lastSwitchedAt: Date.now() },
+    })
+    act(() => {
+      mounted.actions.selectProfile('p1')
+      mounted.actions.openLiveTuner()
+    })
+    const tuner = render(<ThemeLiveTuner useStore={useTestStore} t={t} {...mounted.actions} />)
+    const slider = within(tuner.container).getByRole('slider', { name: en['slider.backgroundOpacity'] })
+    fireEvent.pointerDown(slider)
+    act(() => mocks.schedulers.at(-1)!.onRotate('p2'))
+    fireEvent.change(slider, { target: { value: '0.4' } })
+
+    const afterChange = mounted.instance.getSnapshot()
+    expect(afterChange.workspace.activeProfileId).toBe('p2')
+    expect(afterChange.editingTarget).toBe('p1')
+    expect(afterChange.workspace.profiles.find((profile) => profile.id === 'p1')!.overrides.backgroundOpacity).toBe(0.4)
+    expect(afterChange.workspace.profiles.find((profile) => profile.id === 'p2')!.overrides.backgroundOpacity).toBeUndefined()
+
+    fireEvent.pointerUp(slider)
+    expect(mounted.instance.getSnapshot().editingTarget).toBe('p2')
+    tuner.unmount()
+  })
+
   it('multi-selects profiles into the pool, toggles scheduled rotation and rotates manually', () => {
     const { mounted, harness } = setupStudio({
       profiles: [
@@ -915,6 +1257,27 @@ describe('theme library filters and favourites', () => {
 // ── Runtime wiring: keyboard, cross-tab sync, bundles, reset ────────────────
 
 describe('apply(ctx) runtime wiring', () => {
+  it('assigns one automatic rotation writer across tabs', () => {
+    seedWorkspace({
+      profiles: [makeProfile('p1', 'Aurora', { inRotation: true }), makeProfile('p2', 'Nebula', { inRotation: true })],
+      activeProfileId: 'p1',
+      rotation: { enabled: true, intervalMinutes: 5, order: 'sequential', lastSwitchedAt: Date.now() },
+    })
+    const firstHarness = createHarness()
+    harnesses.push(firstHarness)
+    apply(firstHarness.ctx)
+    const firstScheduler = mocks.schedulers.at(-1)!
+
+    const secondHarness = createHarness()
+    harnesses.push(secondHarness)
+    apply(secondHarness.ctx)
+    const secondScheduler = mocks.schedulers.at(-1)!
+    expect(firstScheduler.sync.mock.calls.at(-1)?.[0].rotation.enabled).toBe(true)
+    expect(secondScheduler.sync.mock.calls.at(-1)?.[0].rotation.enabled).toBe(false)
+
+    expect(JSON.parse(window.localStorage.getItem('dsh-custom-theme.rotation')!).owner).toBeTruthy()
+  })
+
   it('rotates with Alt+Shift+T outside editable fields, syncs storage events, and resets/imports bundles', () => {
     const { mounted, harness } = setupStudio({
       profiles: [
@@ -994,7 +1357,29 @@ describe('apply(ctx) runtime wiring', () => {
     const merged = mounted.instance.getSnapshot().workspace.profiles
     expect(merged).toHaveLength(2)
     expect(new Set(merged.map((profile) => profile.id)).size).toBe(2)
-    expect(merged.map((profile) => profile.name)).toEqual(['From Other Tab', 'From Other Tab'])
+    expect(merged.map((profile) => profile.name)).toEqual(['From Other Tab', 'From Other Tab 2'])
+  })
+
+  it('merges pending local edits with remote changes and keeps local values on field conflicts', () => {
+    const { mounted } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora')],
+      activeProfileId: 'p1',
+    })
+    act(() => mounted.actions.setGlobalScalar('surfaceAlpha', 0.42))
+    const otherTab: ThemeWorkspaceState = {
+      ...createDefaultWorkspace(),
+      profiles: [makeProfile('p9', 'From Other Tab')],
+      activeProfileId: 'p9',
+      globalDefaults: { ...createDefaultWorkspace().globalDefaults, surfaceAlpha: 0.9 },
+    }
+    act(() => {
+      window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY, newValue: JSON.stringify(otherTab) }))
+    })
+    const workspace = mounted.instance.getSnapshot().workspace
+    expect(workspace.globalDefaults.surfaceAlpha).toBe(0.42)
+    expect(workspace.profiles.map((profile) => profile.id)).toEqual(['p9'])
+    expect(JSON.parse(window.localStorage.getItem(STORAGE_KEY)!).globalDefaults.surfaceAlpha).toBe(0.42)
+    expect(mounted.instance.getSnapshot().statusMessage).toBe(en['error.concurrentEdit'])
   })
 })
 

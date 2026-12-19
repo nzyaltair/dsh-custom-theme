@@ -115,6 +115,7 @@ export function ThemeLiveTuner(props: ThemeStudioPageProps) {
   const panelRef = useRef<HTMLDivElement | null>(null)
   const dragOriginRef = useRef<{ startX: number; startY: number; baseX: number; baseY: number } | null>(null)
   const slidingRef = useRef(false)
+  const sliderTargetRef = useRef<string | null>(null)
 
   // Always clear data-dsw-sliding on close or unmount.
   useEffect(() => {
@@ -180,6 +181,7 @@ export function ThemeLiveTuner(props: ThemeStudioPageProps) {
 
   const startSliding = (): void => {
     slidingRef.current = true
+    sliderTargetRef.current = editingProfileId ?? 'global'
     document.body.setAttribute('data-dsw-sliding', '')
   }
 
@@ -187,14 +189,17 @@ export function ThemeLiveTuner(props: ThemeStudioPageProps) {
     if (!slidingRef.current) return
     slidingRef.current = false
     document.body.removeAttribute('data-dsw-sliding')
+    sliderTargetRef.current = null
+    props.setEditingTarget(activeProfile?.id ?? 'global')
   }
 
   const overridden = (key: ScalarVisualKey): boolean =>
     editingProfile !== null && isScalarOverridden(editingProfile, key)
 
   const setScalar = <K extends ScalarVisualKey>(key: K, value: VisualSettings[K]): void => {
-    if (editingProfileId === null) props.setGlobalScalar(key, value)
-    else props.setProfileScalar(editingProfileId, key, value)
+    const target = sliderTargetRef.current ?? editingProfileId ?? 'global'
+    if (target === 'global') props.setGlobalScalar(key, value)
+    else props.setProfileScalar(target, key, value)
   }
 
   const resetScalar = (key: ScalarVisualKey): void => {
@@ -240,6 +245,8 @@ export function ThemeLiveTuner(props: ThemeStudioPageProps) {
     const nextId = event.target.value
     if (nextId === '') {
       props.applyStockDefault()
+    } else if (nextId === '__global__') {
+      props.selectProfile(null)
     } else {
       props.selectProfile(nextId)
     }
@@ -289,6 +296,12 @@ export function ThemeLiveTuner(props: ThemeStudioPageProps) {
           onPointerDown={startSliding}
           onPointerUp={endSliding}
           onPointerCancel={endSliding}
+          onKeyDown={(event) => {
+            if (['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key)) {
+              if (!slidingRef.current) startSliding()
+            }
+          }}
+          onKeyUp={endSliding}
           onBlur={endSliding}
           onChange={(e) => {
             const next = Number(e.target.value)
@@ -372,10 +385,11 @@ export function ThemeLiveTuner(props: ThemeStudioPageProps) {
               <select
                 className={styles.profileSelect}
                 aria-label={t('tuner.profileSelect')}
-                value={activeProfile?.id ?? ''}
+                value={activeProfile?.id ?? (workspace.stockMode ? '' : '__global__')}
                 onChange={handleProfileChange}
               >
                 <option value="">{t('tuner.noProfile')}</option>
+                <option value="__global__">{t('tuner.globalDefaults')}</option>
                 {workspace.profiles.map((profile) => (
                   <option key={profile.id} value={profile.id}>
                     {profile.name}
@@ -408,6 +422,12 @@ export function ThemeLiveTuner(props: ThemeStudioPageProps) {
               </button>
             </div>
 
+            {editingProfile !== null && activeProfile !== null && editingProfile.id !== activeProfile.id && (
+              <p className={styles.inlineNote} role="status">
+                {t('tuner.editingOther', { editing: editingProfile.name, active: activeProfile.name })}
+              </p>
+            )}
+
             <div className={styles.segmented} role="group" aria-label={t('tuner.targetLabel')}>
               <button
                 type="button"
@@ -438,15 +458,37 @@ export function ThemeLiveTuner(props: ThemeStudioPageProps) {
                 type="button"
                 role="tab"
                 aria-selected={tab === item.id}
+                aria-controls={`tuner-panel-${item.id}`}
+                id={`tuner-tab-${item.id}`}
+                data-tuner-tab={item.id}
+                tabIndex={tab === item.id ? 0 : -1}
                 className={cx(styles.tabBtn, tab === item.id && styles.tabBtnActive)}
                 onClick={() => setTab(item.id)}
+                onKeyDown={(event) => {
+                  const currentIndex = TABS.findIndex((candidate) => candidate.id === item.id)
+                  let nextIndex: number | null = null
+                  if (event.key === 'ArrowRight') nextIndex = (currentIndex + 1) % TABS.length
+                  else if (event.key === 'ArrowLeft') nextIndex = (currentIndex - 1 + TABS.length) % TABS.length
+                  else if (event.key === 'Home') nextIndex = 0
+                  else if (event.key === 'End') nextIndex = TABS.length - 1
+                  if (nextIndex === null) return
+                  event.preventDefault()
+                  const nextTab = TABS[nextIndex]!
+                  setTab(nextTab.id)
+                  panelRef.current?.querySelector<HTMLButtonElement>(`[data-tuner-tab="${nextTab.id}"]`)?.focus()
+                }}
               >
                 {t(item.labelKey)}
               </button>
             ))}
           </div>
 
-          <div className={styles.body}>
+          <div
+            className={styles.body}
+            role="tabpanel"
+            id={`tuner-panel-${tab}`}
+            aria-labelledby={`tuner-tab-${tab}`}
+          >
             {tab === 'scrim' && (
               <>
                 {sliderRow('backgroundOpacity', t('slider.backgroundOpacity'), visuals.backgroundOpacity, 0, 1, 0.01, formatPercent(visuals.backgroundOpacity))}

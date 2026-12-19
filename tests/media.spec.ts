@@ -16,6 +16,7 @@ import {
 import {
   ACCEPTED_MEDIA_MIME,
   MAX_MEDIA_BYTES,
+  MAX_MEDIA_PIXELS,
   detectAnimatedImage,
   ensureBlurCacheForMedia,
   importLocalMediaFile,
@@ -293,6 +294,15 @@ describe('media-db', () => {
     } finally {
       db.close()
     }
+  })
+
+  it('reports a blocked database upgrade instead of waiting forever', async () => {
+    vi.spyOn(indexedDB, 'open').mockImplementation(() => {
+      const request = {} as IDBOpenDBRequest
+      queueMicrotask(() => request.onblocked?.(new Event('blocked') as IDBVersionChangeEvent))
+      return request
+    })
+    await expect(putBlob(new Blob(['asset']))).rejects.toThrow(/upgrade is blocked/i)
   })
 
   it('putBlob resolves with the key and getBlob round-trips the blob', async () => {
@@ -583,6 +593,16 @@ describe('importLocalMediaFile', () => {
     expect(await listBlobKeys()).toEqual([])
   })
 
+  it('rejects mismatched media signatures and oversized PNG dimensions before storing blobs', async () => {
+    await expect(importLocalMediaFile(new File(['not a png'], 'fake.png', { type: 'image/png' })))
+      .rejects.toThrow(/does not match/i)
+    const oversizedPng = makePng()
+    oversizedPng.set(u32be(MAX_MEDIA_PIXELS + 1), 16)
+    await expect(importLocalMediaFile(new File([oversizedPng], 'huge.png', { type: 'image/png' })))
+      .rejects.toThrow(/pixel limit/i)
+    expect(await listBlobKeys()).toEqual([])
+  })
+
   it('imports a static image, samples stats and generates thumb + blur caches', async () => {
     installFakeCanvas(fillPixels(100, 0, 0))
     const bitmap = installFakeBitmap(1600, 900)
@@ -712,7 +732,7 @@ describe('importLocalMediaFile', () => {
       }),
     })
 
-    const file = new File([new Uint8Array([0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70])], 'Motion.webm', {
+    const file = new File([new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x93, 0x42, 0x82, 0x88])], 'Motion.webm', {
       type: 'video/webm',
     })
     const result = await importLocalMediaFile(file)
@@ -765,7 +785,7 @@ describe('importRemoteMediaUrl', () => {
 
     const result = await importRemoteMediaUrl(url)
 
-    expect(fetchMock).toHaveBeenCalledWith(url, { mode: 'cors' })
+    expect(fetchMock).toHaveBeenCalledWith(url, expect.objectContaining({ mode: 'cors' }))
     expect(result.media.kind).toBe('image')
     expect(result.media.remoteUrl).toBe(url)
     expect(result.media.blobKey).not.toBe('')
@@ -870,6 +890,47 @@ describe('importRemoteMediaUrl', () => {
     await expect(importRemoteMediaUrl('javascript:alert(1)')).rejects.toThrow(/http/i)
     await expect(importRemoteMediaUrl('file:///C:/wallpaper.png')).rejects.toThrow(/http/i)
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('refuses to cache a response whose declared length exceeds the media budget', async () => {
+    const cancel = vi.fn(async () => undefined)
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      headers: new Headers({
+        'content-type': 'image/png',
+        'content-length': String(MAX_MEDIA_BYTES + 1),
+      }),
+      body: { cancel },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const url = 'https://cdn.example.com/huge.png'
+    const result = await importRemoteMediaUrl(url)
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(result.media.blobKey).toBe('')
+    expect(result.media.remoteUrl).toBe(url)
+    expect(await listBlobKeys()).toEqual([])
+  })
+
+  it('cancels a streamed response as soon as it crosses the media budget', async () => {
+    const cancel = vi.fn(async () => undefined)
+    const releaseLock = vi.fn()
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      headers: new Headers({ 'content-type': 'image/png' }),
+      body: {
+        getReader: () => ({
+          read: async () => ({ done: false, value: { byteLength: MAX_MEDIA_BYTES + 1 } }),
+          cancel,
+          releaseLock,
+        }),
+      },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const result = await importRemoteMediaUrl('https://cdn.example.com/lying-length.png')
+    expect(cancel).toHaveBeenCalledTimes(1)
+    expect(releaseLock).toHaveBeenCalledTimes(1)
+    expect(result.media.blobKey).toBe('')
+    expect(await listBlobKeys()).toEqual([])
   })
 })
 
