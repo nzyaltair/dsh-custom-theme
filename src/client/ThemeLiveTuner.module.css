@@ -39,6 +39,21 @@
   outline-offset: 2px;
 }
 
+/* Blank-session corner trigger rendered by the `conversation.hero.frame` layer. */
+.heroTrigger {
+  position: absolute;
+  top: 12px;
+  right: 16px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 72%, transparent);
+}
+
 /* ---------- Floating panel container ---------- */
 
 .panel {

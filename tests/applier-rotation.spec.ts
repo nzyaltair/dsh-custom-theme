@@ -551,6 +551,113 @@ describe('ThemeApplier', () => {
     }
   })
 
+  it('projects a late-mounted new-session hero over the full conversation area and refreshes on session replacement', async () => {
+    const { applier } = mount()
+    const host = document.createElement('div')
+    host.id = 'root'
+    document.body.append(host)
+
+    const rectOf = (left: number, top: number, width: number, height: number): DOMRect =>
+      ({
+        left,
+        top,
+        width,
+        height,
+        right: left + width,
+        bottom: top + height,
+        x: left,
+        y: top,
+        toJSON: () => ({}),
+      }) as DOMRect
+
+    const layer = document.getElementById(BG_LAYER_ID)!
+    const block = (region: string): HTMLDivElement =>
+      layer.querySelector<HTMLDivElement>(`.dct-bg-scrim-block[data-dct-scrim-region="${region}"]`)!
+
+    try {
+      applier.apply(makeSnapshot({
+        media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+        visuals: { scrimMode: 'region', scrimChat: 0.7, scrimComposer: 0.4 },
+      }))
+      expect(block('chat').style.display).toBe('none')
+
+      // A new-session route can mount after the theme snapshot has already been applied.
+      const center = document.createElement('div')
+      center.className = '_centerCol_abc'
+      const hero = document.createElement('div')
+      hero.setAttribute('data-conversation-content', '')
+      hero.setAttribute('data-conversation-region', 'chat')
+      hero.setAttribute('data-content-phase', 'hero')
+      center.append(hero)
+      center.getBoundingClientRect = () => rectOf(240, 0, 760, 768)
+      hero.getBoundingClientRect = () => rectOf(240, 48, 760, 720)
+      host.append(center)
+
+      await vi.waitFor(() => expect(block('chat').style.display).toBe('block'))
+      expect(block('chat').style.left).toBe('240px')
+      expect(block('chat').style.top).toBe('48px')
+      expect(block('chat').style.width).toBe('760px')
+      expect(block('chat').style.height).toBe('720px')
+      expect(block('chat').style.getPropertyValue('--dct-scrim-block-alpha')).toBe('0.7')
+
+      // The composer scrim overlays the input card independently, just like in a normal conversation.
+      // The chat scrim must still cover the full hero body so the area below the card is never left bright.
+      const composer = document.createElement('div')
+      composer.setAttribute('data-composer-card', '')
+      composer.getBoundingClientRect = () => rectOf(300, 640, 640, 100)
+      hero.append(composer)
+      await vi.waitFor(() => expect(block('composer').style.display).toBe('block'))
+      expect(block('chat').style.height).toBe('720px')
+      expect(block('composer').style.display).toBe('block')
+      expect(block('composer').style.top).toBe('640px')
+      expect(block('composer').style.height).toBe('100px')
+      expect(block('composer').style.getPropertyValue('--dct-scrim-block-alpha')).toBe('0.4')
+
+      // Replacing the hero with a normal transcript must discard the hero geometry and hide its composer.
+      const scroller = document.createElement('div')
+      scroller.style.overflowY = 'auto'
+      const chat = document.createElement('div')
+      chat.setAttribute('data-chat-flow', '')
+      scroller.append(chat)
+      scroller.getBoundingClientRect = () => rectOf(240, 64, 760, 500)
+      chat.getBoundingClientRect = () => rectOf(300, 64, 640, 500)
+      center.replaceChildren(scroller)
+      await vi.waitFor(() => expect(block('chat').style.top).toBe('64px'))
+      expect(block('chat').style.height).toBe('500px')
+      expect(block('composer').style.display).toBe('none')
+    } finally {
+      host.remove()
+    }
+  })
+
+  it('filters unrelated region DOM mutations while still tracking conversation phase changes', async () => {
+    const { applier } = mount()
+    const host = document.createElement('div')
+    host.id = 'root'
+    document.body.append(host)
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockReturnValue(1)
+    try {
+      applier.apply(makeSnapshot({
+        media: { kind: 'image', remoteUrl: REMOTE_IMAGE },
+        visuals: { scrimMode: 'region', scrimChat: 0.6 },
+      }))
+      rafSpy.mockClear()
+
+      // Streaming/content-only nodes do not request layout measurements.
+      host.append(document.createElement('span'))
+      await flush()
+      expect(rafSpy).not.toHaveBeenCalled()
+
+      // Entering/leaving the new-session hero is a structural phase change.
+      host.setAttribute('data-content-phase', 'hero')
+      await flush()
+      expect(rafSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      rafSpy.mockRestore()
+      host.remove()
+    }
+  })
+
   it('snaps hairline seams between chat, header, sidebar, and rightbar to exact shared edges', () => {
     const { applier } = mount()
     const host = document.createElement('div')

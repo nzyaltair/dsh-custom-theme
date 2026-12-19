@@ -27,7 +27,7 @@ import {
 } from '../src/theme-schema.ts'
 import { en, zh } from '../src/client/locales.ts'
 import { createDefaultWorkspace, type ThemeStudioActions, type ThemeStudioState, type ThemeStudioStoreActions } from '../src/client/store.ts'
-import { ThemeHeaderTunerButton, type ThemeHeaderTunerButtonProps } from '../src/client/ThemeHeaderTunerButton.tsx'
+import { ThemeHeaderTunerButton, ThemeHeroTunerFrame, type ThemeHeaderTunerButtonProps } from '../src/client/ThemeHeaderTunerButton.tsx'
 import { ThemeLiveTuner } from '../src/client/ThemeLiveTuner.tsx'
 import { ThemeSidebarIcon } from '../src/client/ThemeSidebarIcon.tsx'
 import { ThemeStudioPage } from '../src/client/ThemeStudioPage.tsx'
@@ -324,6 +324,7 @@ describe('apply(ctx) slot registration and lifecycle', () => {
       'main',
       'shell.overlay',
       'conversation.session.header.utilities',
+      'conversation.hero.frame',
     ])
     expect(harness.registrations.some((item) => item.name === 'settings.general.item')).toBe(false)
     expect(harness.injectCalls).toEqual([
@@ -331,6 +332,7 @@ describe('apply(ctx) slot registration and lifecycle', () => {
       'main',
       'shell.overlay',
       'conversation.session.header.utilities',
+      'conversation.hero.frame',
     ])
 
     const sidebar = harness.registrations[0]!
@@ -358,6 +360,14 @@ describe('apply(ctx) slot registration and lifecycle', () => {
     expect(headerUtility.spec.id).toBe(PANEL_ID)
     expect(headerUtility.spec.store).toBeUndefined()
     expect(headerUtility.component).toBe(ThemeHeaderTunerButton)
+
+    const heroUtility = harness.registrations[4]!
+    expect(heroUtility.spec.id).toBe(PANEL_ID)
+    expect(heroUtility.spec.order).toBe(100)
+    expect(heroUtility.spec.locale).toBe(LOCALE_NS)
+    expect(heroUtility.spec.store).toBeUndefined()
+    expect(heroUtility.component).toBe(ThemeHeroTunerFrame)
+    expect(heroUtility.spec.inject).toBeTypeOf('function')
 
     // Locale namespace registration + binding, with both complete dictionaries.
     expect(harness.localeRegistrations).toHaveLength(1)
@@ -411,7 +421,7 @@ describe('apply(ctx) slot registration and lifecycle', () => {
     expect(mocks.appliers[0]!.dispose).toHaveBeenCalledTimes(1)
     expect(mocks.schedulers[0]!.dispose).toHaveBeenCalledTimes(1)
     expect(harness.localeDisposed()).toBe(1)
-    expect(harness.slotDisposers).toHaveLength(4)
+    expect(harness.slotDisposers).toHaveLength(5)
     for (const disposer of harness.slotDisposers) expect(disposer).toHaveBeenCalledTimes(1)
 
     const removedNames = removeSpy.mock.calls.map((call) => String(call[0]))
@@ -1106,5 +1116,80 @@ describe('floating Live Theme Tuner overlay and triggers', () => {
     // Escape closes the tuner cleanly.
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(screen.queryByTestId('live-tuner')).toBeNull()
+  })
+
+  it('opens the tuner from the new-session hero frame layer and exposes live region sliders', () => {
+    const defaults = createDefaultWorkspace().globalDefaults
+    seedWorkspace({
+      activeProfileId: null,
+      profiles: [],
+      globalDefaults: {
+        ...defaults,
+        scrimMode: 'region',
+        scrimChat: 0.5,
+        scrimPanel: 0.8,
+        scrimSidebar: 0.6,
+        scrimRightbar: 0.6,
+        scrimComposer: 0,
+        scrimHeader: 0.7,
+      },
+    })
+    const harness = createHarness()
+    harnesses.push(harness)
+    apply(harness.ctx)
+
+    const overlay = harness.registrations.find((r) => r.name === 'shell.overlay')!
+    const heroSlot = harness.registrations.find((r) => r.name === 'conversation.hero.frame')!
+    const instance = (overlay.spec.store as StoreEngineHandle).create()
+    const overlayActions = (overlay.spec.inject as (a: ThemeStudioStoreActions) => ThemeStudioActions)(instance.actions)
+    const heroProps = (heroSlot.spec.inject as () => Omit<ThemeHeaderTunerButtonProps, 't'>)()
+    activeStoreInstance = instance
+
+    // New-session hero only: the normal conversation header slot is not rendered.
+    const view = render(
+      <>
+        <ThemeHeroTunerFrame {...heroProps} hero t={t}>
+          <div data-testid="hero-scroll-body" />
+        </ThemeHeroTunerFrame>
+        <ThemeLiveTuner useStore={useTestStore} t={t} {...overlayActions} />
+      </>,
+    )
+
+    const heroBtn = screen.getByTestId('live-tuner-header-trigger')
+    expect(screen.getByTestId('hero-scroll-body')).toBeTruthy()
+    expect(heroBtn.getAttribute('aria-pressed')).toBe('false')
+    expect(screen.queryByTestId('live-tuner')).toBeNull()
+
+    fireEvent.click(heroBtn)
+    expect(heroBtn.getAttribute('aria-pressed')).toBe('true')
+    const tuner = screen.getByTestId('live-tuner')
+    expect(within(tuner).getByRole('button', { name: en['scrim.mode.region'] }).getAttribute('aria-pressed')).toBe('true')
+    for (const labelKey of [
+      'slider.scrimChat',
+      'slider.scrimPanel',
+      'slider.scrimSidebar',
+      'slider.scrimRightbar',
+      'slider.scrimComposer',
+      'slider.scrimHeader',
+    ] as const) {
+      expect(within(tuner).getByRole('slider', { name: en[labelKey] })).toBeTruthy()
+    }
+
+    const chatSlider = within(tuner).getByRole('slider', { name: en['slider.scrimChat'] })
+    fireEvent.change(chatSlider, { target: { value: '0.75' } })
+    expect(instance.getSnapshot().workspace.globalDefaults.scrimChat).toBe(0.75)
+    expect(latestSnapshot().visuals.scrimChat).toBe(0.75)
+
+    fireEvent.click(heroBtn)
+    expect(screen.queryByTestId('live-tuner')).toBeNull()
+
+    // The layer must stay inert outside the blank home and never drop its children.
+    view.rerender(
+      <ThemeHeroTunerFrame {...heroProps} hero={false} t={t}>
+        <div data-testid="active-chat-body" />
+      </ThemeHeroTunerFrame>,
+    )
+    expect(screen.getByTestId('active-chat-body')).toBeTruthy()
+    expect(screen.queryByTestId('live-tuner-header-trigger')).toBeNull()
   })
 })

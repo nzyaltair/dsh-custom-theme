@@ -64,7 +64,7 @@ import {
   type ThemeStudioActions,
   type ThemeStudioStoreActions,
 } from './store.ts'
-import { ThemeHeaderTunerButton } from './ThemeHeaderTunerButton.tsx'
+import { ThemeHeaderTunerButton, ThemeHeroTunerFrame } from './ThemeHeaderTunerButton.tsx'
 import { ThemeLiveTuner } from './ThemeLiveTuner.tsx'
 import { ThemeSidebarIcon } from './ThemeSidebarIcon.tsx'
 import { ThemeStudioPage } from './ThemeStudioPage.tsx'
@@ -999,7 +999,24 @@ export function apply(ctx: ClientContext): void {
         ThemeHeaderTunerButton as never,
       ),
     )
+    const offHeroTunerButton = ctx.slots.inject('conversation.hero.frame', () =>
+      ctx.slots.register(
+        {
+          name: 'conversation.hero.frame',
+          id: PANEL_ID,
+          order: 100,
+          locale: LOCALE_NS,
+          inject: () => ({
+            toggleLiveTuner,
+            subscribeLiveTunerOpen,
+            getLiveTunerOpen,
+          }),
+        },
+        ThemeHeroTunerFrame as never,
+      ),
+    )
     return () => {
+      offHeroTunerButton()
       offHeaderButton()
       offOverlay()
       offMain()

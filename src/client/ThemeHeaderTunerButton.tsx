@@ -6,6 +6,7 @@
  * `useSyncExternalStore`.
  */
 import { useSyncExternalStore } from 'react'
+import type { ReactNode } from 'react'
 import type { ThemeTranslate } from './ThemeStudioPage.tsx'
 import styles from './ThemeLiveTuner.module.css'
 
@@ -54,5 +55,29 @@ export function ThemeHeaderTunerButton({
         <circle cx="11" cy="18" r="2.2" fill="currentColor" />
       </svg>
     </button>
+  )
+}
+
+export interface ThemeHeroTunerFrameProps extends ThemeHeaderTunerButtonProps {
+  /** True only for the blank home of a standalone conversation. */
+  hero?: boolean
+  children?: ReactNode
+}
+
+/**
+ * `conversation.hero.frame` HOC layer: render the conversation content unchanged
+ * and add a tuner trigger in the blank-session corner. The regular header slot is
+ * absent on the new-session page, so this gives the same tuner its home entry.
+ */
+export function ThemeHeroTunerFrame({ hero = false, children, ...buttonProps }: ThemeHeroTunerFrameProps) {
+  return (
+    <>
+      {children}
+      {hero && (
+        <div className={styles.heroTrigger}>
+          <ThemeHeaderTunerButton {...buttonProps} />
+        </div>
+      )}
+    </>
   )
 }

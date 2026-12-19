@@ -128,13 +128,19 @@ function roundTo(value: number, decimals: number): number {
 
 /** Selectors that resolve each text region in the host DOM. */
 const SCRIM_REGION_SELECTORS: Record<ScrimRegion, readonly string[]> = {
-  chat: ['[data-chat-flow]:not([data-step-process-content])'],
+  chat: [
+    '[data-conversation-content][data-conversation-region="chat"][data-content-phase="hero"]',
+    '[data-chat-flow]:not([data-step-process-content])',
+  ],
   panel: ['[data-global-panel]'],
   sidebar: ['[class*="_sidebarCol"]', '[class*="sidebarCol" i]'],
   rightbar: ['[data-sidebar-right-panel][data-sidebar-right-open]', '[class*="_rightbarCol"]'],
   composer: ['[data-composer-card]'],
   header: ['[class*="_centerCol"] header[data-window-drag]', 'header[data-window-drag]'],
 }
+
+const HERO_CHAT_SELECTOR = SCRIM_REGION_SELECTORS.chat[0]!
+const SCRIM_TOPOLOGY_SELECTOR = Object.values(SCRIM_REGION_SELECTORS).flat().join(',')
 
 interface ScrimBlockRect {
   left: number
@@ -163,6 +169,17 @@ function queryRegionElement(region: ScrimRegion): Element | null {
   return null
 }
 
+/** Return whether a DOM mutation can add, remove, or replace a scrim target. */
+function isScrimTopologyMutation(mutation: MutationRecord): boolean {
+  if (mutation.type === 'attributes') return true
+  if (mutation.type !== 'childList') return false
+  for (const node of [...mutation.addedNodes, ...mutation.removedNodes]) {
+    if (!(node instanceof Element)) continue
+    if (node.matches(SCRIM_TOPOLOGY_SELECTOR) || node.querySelector(SCRIM_TOPOLOGY_SELECTOR) !== null) return true
+  }
+  return false
+}
+
 /** Nearest ancestor that scrolls vertically (used for the chat column's bounds). */
 function findVerticalScrollParent(el: Element): Element | null {
   let node = el.parentElement
@@ -180,14 +197,20 @@ function measureScrimRegion(region: ScrimRegion, el: Element): ScrimBlockRect | 
   if (rect.width <= 0 || rect.height <= 0) return null
   let { left, top, width, height } = rect
   if (region === 'chat') {
-    const scroller = findVerticalScrollParent(el)
-    if (scroller !== null) {
-      const viewport = scroller.getBoundingClientRect()
-      if (viewport.width > 0 && viewport.height > 0) {
-        left = viewport.left
-        top = viewport.top
-        width = viewport.width
-        height = viewport.height
+    // The new-session hero body already fills the whole conversation column and
+    // includes the composer seat. Keep its full bounds (like the chat scrollport)
+    // so the chat scrim never stops halfway; the optional composer scrim overlays
+    // the input card independently, exactly as in an active conversation.
+    if (!el.matches(HERO_CHAT_SELECTOR)) {
+      const scroller = findVerticalScrollParent(el)
+      if (scroller !== null) {
+        const viewport = scroller.getBoundingClientRect()
+        if (viewport.width > 0 && viewport.height > 0) {
+          left = viewport.left
+          top = viewport.top
+          width = viewport.width
+          height = viewport.height
+        }
       }
     }
     // Align horizontally to the enclosing center column so inner scrollbars or
@@ -1217,6 +1240,10 @@ export class ThemeApplier {
     this.scheduleScrimRefresh()
   }
 
+  private readonly onScrimMutations = (mutations: MutationRecord[]): void => {
+    if (mutations.some(isScrimTopologyMutation)) this.scheduleScrimRefresh()
+  }
+
   private readonly onScrimTransitionEnd = (event: TransitionEvent): void => {
     if (SCRIM_LAYOUT_TRANSITION_PROPS.has(event.propertyName)) {
       this.scheduleScrimRefresh()
@@ -1473,13 +1500,15 @@ export class ThemeApplier {
       this.scrimResizeObserver.observe(frame)
     }
     if (typeof MutationObserver !== 'undefined') {
-      this.scrimMutationObserver = new MutationObserver(this.onScrimViewportChange)
+      this.scrimMutationObserver = new MutationObserver(this.onScrimMutations)
       const attrRoot = document.getElementById('root') ?? frame
       this.scrimMutationObserver.observe(attrRoot, {
         attributes: true,
         subtree: true,
+        childList: true,
         attributeFilter: [
           'data-global-panel',
+          'data-content-phase',
           'data-sidebar-collapsed',
           'data-sidebar-drawer',
           'data-rightbar-collapsed',
