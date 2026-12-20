@@ -524,6 +524,14 @@ export function apply(ctx: ClientContext): void {
     next: ThemeWorkspaceState = state,
     options: { deferPersist?: boolean; syncScheduler?: boolean } = {},
   ): boolean {
+    // Any change to what is actually displayed restarts the rotation countdown:
+    // picking a theme, applying stock mode, activating an import, deleting the
+    // active theme, and so on. The scheduler's own commits still set the same
+    // field explicitly; keeping the anchor here avoids a manual pick being
+    // followed by an automatic switch a few seconds later.
+    if (next.activeProfileId !== state.activeProfileId || next.stockMode !== state.stockMode) {
+      next = { ...next, rotation: { ...next.rotation, lastSwitchedAt: Date.now() } }
+    }
     if (options.deferPersist) {
       state = next
       schedulePersist()

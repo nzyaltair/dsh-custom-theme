@@ -31,6 +31,9 @@ export const en = {
   'rotation.prev': 'Previous',
   'rotation.next': 'Next',
   'rotation.poolHint': 'Tick “Rotation” on a theme card to add it to the pool. Manual buttons need at least one selected theme.',
+  'rotation.nextSwitchAt': 'Next switch around {time}',
+  'rotation.nextDueNow': 'Switching shortly',
+  'rotation.manualResetHint': 'Picking a theme restarts the countdown',
 
   'actions.reducedEffects': 'Reduced Effects',
   'actions.export': 'Export JSON',
@@ -273,6 +276,8 @@ export const en = {
 
   'performance.reducedEffects': 'Reduced Effects',
   'performance.reducedEffectsHint': 'Turn off wallpaper and glass blur. Freeze animated and video wallpapers to their poster frame.',
+  'performance.ignoreSystemReducedMotion': 'Ignore System Reduced Motion',
+  'performance.ignoreSystemReducedMotionHint': 'Keep animated and video wallpapers playing when the system asks for reduced motion. On by default; turn it off to follow the system preference. Reduced Effects and Pause on Blur still apply.',
   'performance.pauseOnBlur': 'Pause on Blur',
   'performance.pauseOnBlurHint': 'Freeze animated backgrounds while the window is unfocused or hidden.',
   'performance.forceMute': 'Force Mute Videos',
@@ -282,6 +287,8 @@ export const en = {
   'performance.narrowDegrade': 'Narrow Screen Degrade',
   'performance.narrowDegradeHint': 'Soften offsets and heavy backdrop blur on narrow or split-screen viewports.',
   'performance.reducedEffectsActive': 'Reduced effects is on — wallpaper and glass blur are off, and animated backgrounds are frozen.',
+  'performance.systemReducedMotionActive': 'System reduced motion is on — animated and video wallpapers are paused.',
+  'performance.systemReducedMotionAction': 'Play anyway',
   'performance.globalOnly': 'These switches are global and apply to every theme.',
 
   'status.mediaError': 'The background media could not be loaded or decoded. Try another file or format.',
@@ -364,6 +371,9 @@ export const zh: Record<ThemeLocaleKey, string> = {
   'rotation.prev': '上一张',
   'rotation.next': '下一张',
   'rotation.poolHint': '在主题卡片上勾选「轮播」即可加入轮播池；手动切换至少需要选中一套方案。',
+  'rotation.nextSwitchAt': '下次轮换约 {time}',
+  'rotation.nextDueNow': '即将轮换',
+  'rotation.manualResetHint': '手动切换主题会重新计时',
 
   'actions.reducedEffects': '省电降级',
   'actions.export': '导出配置',
@@ -606,6 +616,8 @@ export const zh: Record<ThemeLocaleKey, string> = {
 
   'performance.reducedEffects': '省电降级',
   'performance.reducedEffectsHint': '关闭壁纸与毛玻璃模糊，并将动图/视频壁纸冻结为首帧封面。',
+  'performance.ignoreSystemReducedMotion': '忽略系统减少动态效果',
+  'performance.ignoreSystemReducedMotionHint': '默认开启：系统开启「减少动态效果」时仍播放动图/视频壁纸；关闭后遵循系统偏好。「省电降级」与失焦暂停仍然生效。',
   'performance.pauseOnBlur': '失焦暂停动图/视频',
   'performance.pauseOnBlurHint': '窗口失焦或隐藏时暂停动图/视频背景。',
   'performance.forceMute': '视频强制静音',
@@ -615,6 +627,8 @@ export const zh: Record<ThemeLocaleKey, string> = {
   'performance.narrowDegrade': '窄屏自适应降级',
   'performance.narrowDegradeHint': '在窄屏或分屏视口下自动减弱位移与高强度背景模糊。',
   'performance.reducedEffectsActive': '省电降级已开启——壁纸与毛玻璃模糊已关闭，动图/视频背景已冻结。',
+  'performance.systemReducedMotionActive': '系统已开启「减少动态效果」，动图/视频壁纸当前已暂停。',
+  'performance.systemReducedMotionAction': '仍然播放',
   'performance.globalOnly': '以下开关为全局设置，对所有主题方案生效。',
 
   'status.mediaError': '背景媒体加载或解码失败，请尝试其他文件或格式。',

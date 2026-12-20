@@ -35,6 +35,7 @@ import {
   promoteProfileToGlobal,
   resolveActiveSnapshot,
   sanitizeMedia,
+  sanitizePerformanceConfig,
   sanitizeWorkspaceState,
   type ThemeProfile,
   type ThemeWorkspaceState,
@@ -128,6 +129,29 @@ describe('theme-schema', () => {
     expect(clean.rotation.order).toBe('random')
     expect(clean.performance.reducedEffects).toBe(true)
     expect(clean.performance.forceMute).toBe(false)
+    expect(clean.performance.ignoreSystemReducedMotion).toBe(true)
+  })
+
+  it('defaults ignoreSystemReducedMotion to true and preserves an explicit false', () => {
+    expect(DEFAULT_WORKSPACE_STATE.performance.ignoreSystemReducedMotion).toBe(true)
+    expect(sanitizePerformanceConfig(undefined).ignoreSystemReducedMotion).toBe(true)
+    expect(sanitizePerformanceConfig({ ignoreSystemReducedMotion: 'yes' }).ignoreSystemReducedMotion).toBe(true)
+    expect(sanitizePerformanceConfig({ ignoreSystemReducedMotion: false }).ignoreSystemReducedMotion).toBe(false)
+    expect(sanitizePerformanceConfig({ ignoreSystemReducedMotion: true }).ignoreSystemReducedMotion).toBe(true)
+
+    const legacy = sanitizeWorkspaceState({
+      version: WORKSPACE_VERSION,
+      performance: { reducedEffects: false, pauseOnBlur: true, forceMute: true },
+    })
+    expect(legacy.performance.ignoreSystemReducedMotion).toBe(true)
+
+    const legacyBundle = parseWorkspaceBundle(JSON.stringify({
+      format: 'dsh-custom-theme-bundle',
+      version: WORKSPACE_VERSION,
+      profiles: [],
+      performance: { pauseOnBlur: true },
+    }))
+    expect(legacyBundle.performance?.ignoreSystemReducedMotion).toBe(true)
   })
 
   it('tracks, merges, clears, and promotes per-profile overrides accurately', () => {
@@ -220,6 +244,7 @@ describe('theme-schema', () => {
         dark: { ...DEFAULT_MODE_PALETTE },
       },
       rotation: { enabled: true, intervalMinutes: 15, order: 'random', lastSwitchedAt: 0 },
+      performance: { ...DEFAULT_WORKSPACE_STATE.performance, ignoreSystemReducedMotion: true },
       profiles: [
         makeProfile({
           id: 'p-remote',
@@ -237,6 +262,7 @@ describe('theme-schema', () => {
     expect(imported.globalDefaults.scrimDirection).toBe('left')
     expect(imported.globalDefaults.light.accent).toBe('#3b82f6')
     expect(imported.rotation?.intervalMinutes).toBe(15)
+    expect(imported.performance?.ignoreSystemReducedMotion).toBe(true)
     expect(imported.profiles).toHaveLength(1)
     expect(imported.profiles[0]!.media.remoteUrl).toBe('https://example.com/sunset.jpg')
     expect(imported.profiles[0]!.overrides.scrimDirection).toBe('vignette')

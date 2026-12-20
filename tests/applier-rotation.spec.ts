@@ -251,6 +251,7 @@ describe('ThemeApplier', () => {
     for (const applier of mounted) applier.dispose()
     mounted.length = 0
     vi.restoreAllMocks()
+    vi.unstubAllGlobals()
     document.head.innerHTML = ''
     document.body.innerHTML = ''
     document.documentElement.removeAttribute('style')
@@ -1139,7 +1140,7 @@ describe('ThemeApplier', () => {
     const { applier } = mount()
     applier.apply(makeSnapshot({
       media: { kind: 'animated-image', blobKey: 'anim-key', posterKey: 'poster-key' },
-      performance: { pauseOnBlur: false },
+      performance: { pauseOnBlur: false, ignoreSystemReducedMotion: false },
     }))
     await flush()
     const [animUrl, posterUrl] = createObjectUrl.mock.results.map((result) => result.value as string)
@@ -1151,6 +1152,102 @@ describe('ThemeApplier', () => {
     expect(bgImage()).toBe(`url("${animUrl}")`)
     applier.dispose()
     expect(query.removeEventListener).toHaveBeenCalledTimes(1)
+  })
+
+  it('pauses video under system reduced motion unless the override is enabled', async () => {
+    const query = {
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }
+    vi.stubGlobal('matchMedia', vi.fn(() => query))
+    getBlobMock.mockImplementation(async (key) => {
+      if (key === 'video-key') return new Blob(['video'], { type: 'video/mp4' })
+      if (key === 'poster-key') return new Blob(['poster'], { type: 'image/png' })
+      return null
+    })
+    const { applier } = mount()
+    const media = { kind: 'video' as const, blobKey: 'video-key', posterKey: 'poster-key' }
+    const layer = () => document.getElementById(BG_LAYER_ID)
+    const bgImage = () => document.documentElement.style.getPropertyValue('--dsw-theme-bg-image')
+
+    applier.apply(makeSnapshot({ media, performance: { ignoreSystemReducedMotion: false } }))
+    await flush()
+    expect(playSpy).not.toHaveBeenCalled()
+    expect(layer()?.hasAttribute('data-dct-video')).toBe(true)
+    expect(bgImage()).not.toBe('none')
+    expect(bgImage()).not.toBe('')
+
+    // Enabling the override starts playback without reloading the media.
+    applier.apply(makeSnapshot({ media, performance: { ignoreSystemReducedMotion: true } }))
+    expect(playSpy).toHaveBeenCalled()
+    expect(bgImage()).toBe('none')
+
+    // Turning the override off freezes the video back to its poster.
+    playSpy.mockClear()
+    pauseSpy.mockClear()
+    applier.apply(makeSnapshot({ media, performance: { ignoreSystemReducedMotion: false } }))
+    expect(pauseSpy).toHaveBeenCalled()
+    expect(playSpy).not.toHaveBeenCalled()
+    expect(bgImage()).not.toBe('none')
+  })
+
+  it('ignores system reduced motion by default for dynamic wallpapers', async () => {
+    const query = {
+      matches: true,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }
+    vi.stubGlobal('matchMedia', vi.fn(() => query))
+    getBlobMock.mockImplementation(async () => new Blob(['img'], { type: 'image/gif' }))
+    const { applier } = mount()
+    applier.apply(makeSnapshot({
+      media: { kind: 'animated-image', blobKey: 'anim-key', posterKey: 'poster-key' },
+      performance: { pauseOnBlur: false },
+    }))
+    await flush()
+    const [animUrl, posterUrl] = createObjectUrl.mock.results.map((result) => result.value as string)
+    const bgImage = () => document.documentElement.style.getPropertyValue('--dsw-theme-bg-image')
+    expect(DEFAULT_PERFORMANCE_CONFIG.ignoreSystemReducedMotion).toBe(true)
+    expect(bgImage()).toBe(`url("${animUrl}")`)
+    expect(bgImage()).not.toBe(`url("${posterUrl}")`)
+  })
+
+  it('ignores system reduced motion for animated images when overridden, but reducedEffects still wins', async () => {
+    let onChange: (() => void) | undefined
+    const query = {
+      matches: true,
+      addEventListener: vi.fn((_type: string, listener: () => void) => { onChange = listener }),
+      removeEventListener: vi.fn(),
+    }
+    vi.stubGlobal('matchMedia', vi.fn(() => query))
+    getBlobMock.mockImplementation(async () => new Blob(['img'], { type: 'image/gif' }))
+    const { applier } = mount()
+    const media = { kind: 'animated-image' as const, blobKey: 'anim-key', posterKey: 'poster-key' }
+    const bgImage = () => document.documentElement.style.getPropertyValue('--dsw-theme-bg-image')
+
+    applier.apply(makeSnapshot({
+      media,
+      performance: { pauseOnBlur: false, ignoreSystemReducedMotion: true },
+    }))
+    await flush()
+    const [animUrl, posterUrl] = createObjectUrl.mock.results.map((result) => result.value as string)
+    expect(bgImage()).toBe(`url("${animUrl}")`)
+
+    // System preference changes no longer freeze the wallpaper while overridden.
+    query.matches = false
+    onChange?.()
+    expect(bgImage()).toBe(`url("${animUrl}")`)
+    query.matches = true
+    onChange?.()
+    expect(bgImage()).toBe(`url("${animUrl}")`)
+
+    // The plugin's own Reduced Effects switch always wins.
+    applier.apply(makeSnapshot({
+      media,
+      performance: { pauseOnBlur: false, ignoreSystemReducedMotion: true, reducedEffects: true },
+    }))
+    expect(bgImage()).toBe(`url("${posterUrl}")`)
   })
 
   it('shows the blur backdrop only for contain-blur, preferring the pre-rendered blob over the CSS fallback', async () => {
@@ -1838,6 +1935,27 @@ describe('RotationScheduler', () => {
     vi.advanceTimersByTime(4 * 60_000)
     expect(onRotate).not.toHaveBeenCalled()
     vi.advanceTimersByTime(60_000)
+    expect(onRotate).toHaveBeenCalledWith('b')
+    scheduler.dispose()
+  })
+
+  it('does not postpone an armed timer when sync is called again with an identical state', () => {
+    const onRotate = vi.fn()
+    const scheduler = new RotationScheduler(onRotate)
+    const state = workspace({
+      profiles: pool(),
+      activeProfileId: 'a',
+      rotation: { enabled: true, intervalMinutes: 10, order: 'sequential', lastSwitchedAt: START - (10 * 60_000 - 6_000) },
+    })
+    // Six seconds remain before the deadline.
+    scheduler.sync(state)
+    vi.advanceTimersByTime(2_000)
+    // The fallback lease renews every five seconds; an identical sync used to
+    // clamp the remaining four seconds up to MIN_RESCHEDULE_MS and push the switch out.
+    scheduler.sync(state)
+    expect(vi.getTimerCount()).toBe(1)
+    vi.advanceTimersByTime(4_000)
+    expect(onRotate).toHaveBeenCalledTimes(1)
     expect(onRotate).toHaveBeenCalledWith('b')
     scheduler.dispose()
   })

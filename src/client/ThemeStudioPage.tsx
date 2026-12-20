@@ -17,6 +17,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from 'react'
 import {
   ANCHOR_POSITIONS,
@@ -728,6 +729,29 @@ function SwitchRow({ title, hint, checked, onChange, testId }: SwitchRowProps) {
   )
 }
 
+const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
+
+function subscribeSystemReducedMotion(onChange: () => void): () => void {
+  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return () => {}
+  const query = window.matchMedia(REDUCED_MOTION_QUERY)
+  query.addEventListener?.('change', onChange)
+  return () => query.removeEventListener?.('change', onChange)
+}
+
+function getSystemReducedMotion(): boolean {
+  return typeof window !== 'undefined'
+    && typeof window.matchMedia === 'function'
+    && window.matchMedia(REDUCED_MOTION_QUERY).matches === true
+}
+
+function useSystemReducedMotion(): boolean {
+  return useSyncExternalStore(subscribeSystemReducedMotion, getSystemReducedMotion, () => false)
+}
+
+function formatClockTime(timestamp: number): string {
+  const date = new Date(timestamp)
+  return `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+}
 
 export function ThemeStudioPage(props: ThemeStudioPageProps) {
   const { t, useStore } = props
@@ -737,6 +761,7 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
   const statusMessage = useStore((state) => state.statusMessage)
   const importProgress = useStore((state) => state.importProgress)
   const { profiles, globalDefaults, rotation, performance, activeProfileId } = workspace
+  const systemReducedMotion = useSystemReducedMotion()
 
   const activeProfile = useMemo(
     () => profiles.find((profile) => profile.id === activeProfileId) ?? null,
@@ -745,6 +770,15 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
   const editingProfile =
     editingTarget !== 'global' ? (profiles.find((profile) => profile.id === editingTarget) ?? null) : null
   const editingGlobal = editingProfile === null
+  const activeMedia = activeProfile?.media
+  const systemMotionPaused = systemReducedMotion
+    && performance.ignoreSystemReducedMotion !== true
+    && !performance.reducedEffects
+    && workspace.stockMode !== true
+    && !mediaError
+    && activeMedia !== undefined
+    && (activeMedia.kind === 'video' || activeMedia.kind === 'animated-image')
+    && (activeMedia.blobKey !== '' || activeMedia.remoteUrl !== '')
   const visuals = useMemo<VisualSettings>(
     () => (editingProfile === null ? globalDefaults : mergeVisualSettings(globalDefaults, editingProfile.overrides)),
     [editingProfile, globalDefaults],
@@ -782,6 +816,9 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
   }, [])
 
   const rotationPoolCount = useMemo(() => profiles.filter((profile) => profile.inRotation).length, [profiles])
+  const nextRotationAt = rotation.enabled && rotationPoolCount >= 2
+    ? (rotation.lastSwitchedAt > 0 ? rotation.lastSwitchedAt : Date.now()) + rotation.intervalMinutes * 60_000
+    : null
   const favoriteCount = useMemo(() => profiles.filter((profile) => profile.favorite).length, [profiles])
   const visibleProfiles = useMemo(() => {
     const filtered = profiles.filter((profile) => {
@@ -1217,6 +1254,15 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
                 </button>
               </div>
             </div>
+            {nextRotationAt !== null && (
+              <p className={styles.rotationHint} data-testid="rotation-next-switch">
+                {nextRotationAt <= Date.now()
+                  ? t('rotation.nextDueNow')
+                  : t('rotation.nextSwitchAt', { time: formatClockTime(nextRotationAt) })}
+                {' · '}
+                {t('rotation.manualResetHint')}
+              </p>
+            )}
           </section>
         </header>
 
@@ -1249,6 +1295,22 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
               aria-label={t('status.dismiss')}
             >
               <Icon name="x" size={14} />
+            </button>
+          </div>
+        )}
+        {systemMotionPaused && (
+          <div className={styles.status} role="status" data-testid="reduced-motion-notice">
+            <span className={styles.statusIcon} aria-hidden="true">
+              <Icon name="info" size={15} />
+            </span>
+            <span className={styles.statusText}>{t('performance.systemReducedMotionActive')}</span>
+            <button
+              type="button"
+              className={cx(styles.linkButton, styles.statusAction)}
+              data-testid="reduced-motion-play-anyway"
+              onClick={() => props.updatePerformance({ ignoreSystemReducedMotion: true })}
+            >
+              {t('performance.systemReducedMotionAction')}
             </button>
           </div>
         )}
@@ -1941,6 +2003,13 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
                 testId="performance-reduced-effects"
               />
               <SwitchRow
+                title={t('performance.ignoreSystemReducedMotion')}
+                hint={t('performance.ignoreSystemReducedMotionHint')}
+                checked={performance.ignoreSystemReducedMotion}
+                onChange={(checked) => props.updatePerformance({ ignoreSystemReducedMotion: checked })}
+                testId="performance-ignore-system-reduced-motion"
+              />
+              <SwitchRow
                 title={t('performance.pauseOnBlur')}
                 hint={t('performance.pauseOnBlurHint')}
                 checked={performance.pauseOnBlur}
@@ -1965,6 +2034,11 @@ export function ThemeStudioPage(props: ThemeStudioPageProps) {
                 onChange={(checked) => props.updatePerformance({ narrowDegrade: checked })}
               />
               {reducedEffects && <p className={styles.inlineNote}>{t('performance.reducedEffectsActive')}</p>}
+              {systemMotionPaused && (
+                <p className={styles.inlineNote} data-testid="reduced-motion-panel-note">
+                  {t('performance.systemReducedMotionActive')}
+                </p>
+              )}
             </SectionCard>
           </aside>
         </div>

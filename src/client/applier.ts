@@ -1930,12 +1930,15 @@ export class ThemeApplier {
 
   // ── Media layers ──────────────────────────────────────────────────────────
 
-  /** True while playback should be paused (reduced effects, hidden, or blurred). */
+  /** True while playback should be paused (reduced effects, system reduced motion unless ignored, hidden, or blurred). */
   private isPaused(): boolean {
     const snapshot = this.snapshot
     if (snapshot === undefined) return false
     if (snapshot.performance.reducedEffects) return true
-    if (this.reducedMotionQuery?.matches === true) return true
+    if (
+      this.reducedMotionQuery?.matches === true
+      && snapshot.performance.ignoreSystemReducedMotion !== true
+    ) return true
     if (!snapshot.performance.pauseOnBlur) return false
     const hidden = typeof document !== 'undefined' && document.hidden === true
     return hidden || !this.windowFocused

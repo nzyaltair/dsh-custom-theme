@@ -76,6 +76,7 @@ export function pickPrevProfileId(profiles: readonly ThemeProfile[], currentId: 
 export class RotationScheduler {
   private timer: ReturnType<typeof setTimeout> | undefined
   private generation = 0
+  private signature: string | null = null
 
   constructor(private readonly onRotate: (nextProfileId: string) => void) {}
 
@@ -85,10 +86,29 @@ export class RotationScheduler {
    * clamped to `MIN_RESCHEDULE_MS` instead of firing synchronously.
    */
   sync(state: ThemeWorkspaceState): void {
-    this.clearTimer()
     const { rotation, profiles } = state
-    if (!rotation.enabled) return
-    if (rotationPool(profiles).length < 2) return
+    const pool = rotationPool(profiles)
+    if (!rotation.enabled || pool.length < 2) {
+      this.clearTimer()
+      this.signature = null
+      return
+    }
+
+    // The fallback rotation lease renews every five seconds and unrelated
+    // commits also call sync(). Re-arming an identical state would push an
+    // overdue timer out by MIN_RESCHEDULE_MS again and again, so only rebuild
+    // the timer when something that affects the next switch actually changed.
+    const signature = JSON.stringify([
+      rotation.intervalMinutes,
+      rotation.order,
+      rotation.lastSwitchedAt,
+      state.activeProfileId,
+      pool.map((profile) => profile.id),
+    ])
+    if (this.timer !== undefined && this.signature === signature) return
+
+    this.clearTimer()
+    this.signature = signature
 
     const intervalMs = rotation.intervalMinutes * 60_000
     const last = rotation.lastSwitchedAt
@@ -109,6 +129,7 @@ export class RotationScheduler {
   /** Clear the pending timer and ignore any in-flight callback reschedule. */
   dispose(): void {
     this.clearTimer()
+    this.signature = null
   }
 
   private arm(state: ThemeWorkspaceState, delay: number): void {

@@ -311,6 +311,17 @@ function latestSnapshot(): ResolvedThemeSnapshot {
   return call[0]
 }
 
+function stubSystemReducedMotion(matches: boolean) {
+  let onChange: (() => void) | undefined
+  const query = {
+    matches,
+    addEventListener: vi.fn((_type: string, listener: () => void) => { onChange = listener }),
+    removeEventListener: vi.fn(),
+  }
+  vi.stubGlobal('matchMedia', vi.fn(() => query))
+  return { query, notify: () => onChange?.() }
+}
+
 let harnesses: Harness[] = []
 
 beforeEach(() => {
@@ -336,6 +347,7 @@ afterEach(() => {
   for (const harness of harnesses) harness.disposeAll()
   harnesses = []
   vi.restoreAllMocks()
+  vi.unstubAllGlobals()
   window.localStorage.clear()
   document.body.innerHTML = ''
   document.body.removeAttribute('data-dsw-sliding')
@@ -940,6 +952,82 @@ describe('rotation pool controls', () => {
   })
 })
 
+// ── Rotation timing and countdown ───────────────────────────────────────────
+
+describe('rotation timing and countdown', () => {
+  it('restarts the countdown whenever the displayed theme changes', () => {
+    const old = Date.now() - 25 * 60_000
+    const { mounted, harness } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora', { inRotation: true }), makeProfile('p2', 'Nebula', { inRotation: true })],
+      activeProfileId: 'p1',
+      rotation: { enabled: true, intervalMinutes: 30, order: 'sequential', lastSwitchedAt: old },
+    })
+    harnesses.push(harness)
+    const before = Date.now()
+    act(() => mounted.actions.selectProfile('p2'))
+    const afterSelect = mounted.instance.getSnapshot().workspace.rotation.lastSwitchedAt
+    expect(afterSelect).toBeGreaterThanOrEqual(before)
+    expect(afterSelect).toBeLessThanOrEqual(Date.now())
+    const sync = mocks.schedulers.at(-1)!.sync
+    const lastSyncState = sync.mock.calls.at(-1)?.[0] as { rotation: { lastSwitchedAt: number } } | undefined
+    expect(lastSyncState?.rotation.lastSwitchedAt).toBe(afterSelect)
+
+    // Re-selecting the active theme only switches the editing target.
+    act(() => mounted.actions.setEditingTarget('global'))
+    act(() => mounted.actions.selectProfile('p2'))
+    expect(mounted.instance.getSnapshot().workspace.rotation.lastSwitchedAt).toBe(afterSelect)
+
+    // Unrelated settings do not move the anchor either.
+    act(() => mounted.actions.updatePerformance({ forceMute: false }))
+    expect(mounted.instance.getSnapshot().workspace.rotation.lastSwitchedAt).toBe(afterSelect)
+
+    // Applying the stock default is a wallpaper change too.
+    act(() => mounted.actions.applyStockDefault())
+    expect(mounted.instance.getSnapshot().workspace.rotation.lastSwitchedAt).toBeGreaterThan(afterSelect)
+  })
+
+  it('shows when the next rotation is due and hides it while rotation is off', () => {
+    const last = Date.now() - 25 * 60_000
+    const { mounted, harness } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora', { inRotation: true }), makeProfile('p2', 'Nebula', { inRotation: true })],
+      activeProfileId: 'p1',
+      rotation: { enabled: true, intervalMinutes: 30, order: 'sequential', lastSwitchedAt: last },
+    })
+    harnesses.push(harness)
+    const next = last + 30 * 60_000
+    const date = new Date(next)
+    const time = `${String(date.getHours()).padStart(2, '0')}:${String(date.getMinutes()).padStart(2, '0')}`
+    const hint = screen.getByTestId('rotation-next-switch')
+    expect(hint.textContent).toContain(t('rotation.nextSwitchAt', { time }))
+    expect(hint.textContent).toContain(en['rotation.manualResetHint'])
+
+    // Choosing another theme restarts the countdown from now.
+    act(() => mounted.actions.selectProfile('p2'))
+    const restarted = mounted.instance.getSnapshot().workspace.rotation.lastSwitchedAt + 30 * 60_000
+    const restartedDate = new Date(restarted)
+    const restartedTime = `${String(restartedDate.getHours()).padStart(2, '0')}:${String(restartedDate.getMinutes()).padStart(2, '0')}`
+    expect(screen.getByTestId('rotation-next-switch').textContent).toContain(
+      t('rotation.nextSwitchAt', { time: restartedTime }),
+    )
+
+    // Turning rotation off hides the hint.
+    act(() => mounted.actions.updateRotation({ enabled: false }))
+    expect(screen.queryByTestId('rotation-next-switch')).toBeNull()
+  })
+
+  it('shows an overdue rotation as switching shortly', () => {
+    const { harness } = setupStudio({
+      profiles: [makeProfile('p1', 'Aurora', { inRotation: true }), makeProfile('p2', 'Nebula', { inRotation: true })],
+      activeProfileId: 'p1',
+      rotation: { enabled: true, intervalMinutes: 30, order: 'sequential', lastSwitchedAt: Date.now() - 40 * 60_000 },
+    })
+    harnesses.push(harness)
+    const hint = screen.getByTestId('rotation-next-switch')
+    expect(hint.textContent).toContain(en['rotation.nextDueNow'])
+    expect(hint.textContent).toContain(en['rotation.manualResetHint'])
+  })
+})
+
 // ── Tiling / scrim / slider write-through ───────────────────────────────────
 
 describe('tiling, scrim and slider controls', () => {
@@ -1192,6 +1280,126 @@ describe('performance and safety controls', () => {
     expect(latestSnapshot().visuals.glassBlur).toBe(12)
     expect(reducedSwitch.getAttribute('aria-checked')).toBe('false')
     expect(screen.queryByText(en['performance.reducedEffectsActive'])).toBeNull()
+  })
+
+  it('surfaces system reduced motion for a dynamic wallpaper and lets the user opt out', () => {
+    const motion = stubSystemReducedMotion(true)
+    const defaults = createDefaultWorkspace()
+    const videoProfile = makeProfile('video-1', 'Motion', {
+      media: { ...EMPTY_MEDIA, kind: 'video', blobKey: 'video-key', posterKey: 'poster-key' },
+    })
+    const { harness, mounted } = setupStudio({
+      profiles: [videoProfile],
+      activeProfileId: 'video-1',
+      performance: { ...defaults.performance, ignoreSystemReducedMotion: false },
+    })
+    harnesses.push(harness)
+
+    const notice = screen.getByTestId('reduced-motion-notice')
+    expect(notice.textContent).toContain(en['performance.systemReducedMotionActive'])
+    expect(screen.getByTestId('reduced-motion-play-anyway').textContent).toBe(en['performance.systemReducedMotionAction'])
+
+    // The reason is also visible inside the collapsed-by-default Performance section.
+    const perfToggle = document.querySelector('[data-section="performance"] > button') as HTMLButtonElement
+    fireEvent.click(perfToggle)
+    const ignoreSwitch = screen.getByTestId('performance-ignore-system-reduced-motion')
+    expect(ignoreSwitch.getAttribute('role')).toBe('switch')
+    expect(ignoreSwitch.getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByTestId('reduced-motion-panel-note').textContent).toBe(en['performance.systemReducedMotionActive'])
+
+    // One click from the notice turns the persistent override on and resumes the wallpaper.
+    fireEvent.click(screen.getByTestId('reduced-motion-play-anyway'))
+    expect(mounted.instance.getSnapshot().workspace.performance.ignoreSystemReducedMotion).toBe(true)
+    expect(latestSnapshot().performance.ignoreSystemReducedMotion).toBe(true)
+    expect(ignoreSwitch.getAttribute('aria-checked')).toBe('true')
+    expect(screen.queryByTestId('reduced-motion-notice')).toBeNull()
+    expect(screen.queryByTestId('reduced-motion-panel-note')).toBeNull()
+
+    // Turning the override back off restores the notice.
+    fireEvent.click(ignoreSwitch)
+    expect(mounted.instance.getSnapshot().workspace.performance.ignoreSystemReducedMotion).toBe(false)
+    expect(ignoreSwitch.getAttribute('aria-checked')).toBe('false')
+    expect(screen.getByTestId('reduced-motion-notice')).toBeTruthy()
+
+    // The notice follows live system preference changes without a reload.
+    act(() => {
+      motion.query.matches = false
+      motion.notify()
+    })
+    expect(screen.queryByTestId('reduced-motion-notice')).toBeNull()
+    act(() => {
+      motion.query.matches = true
+      motion.notify()
+    })
+    expect(screen.getByTestId('reduced-motion-notice')).toBeTruthy()
+  })
+
+  it('ignores system reduced motion by default in the studio', () => {
+    stubSystemReducedMotion(true)
+    const defaults = createDefaultWorkspace()
+    const videoProfile = makeProfile('video-1', 'Motion', {
+      media: { ...EMPTY_MEDIA, kind: 'video', blobKey: 'video-key', posterKey: 'poster-key' },
+    })
+    const { harness, mounted } = setupStudio({
+      profiles: [videoProfile],
+      activeProfileId: 'video-1',
+      performance: { ...defaults.performance },
+    })
+    harnesses.push(harness)
+
+    expect(mounted.instance.getSnapshot().workspace.performance.ignoreSystemReducedMotion).toBe(true)
+    expect(latestSnapshot().performance.ignoreSystemReducedMotion).toBe(true)
+    expect(screen.queryByTestId('reduced-motion-notice')).toBeNull()
+
+    const perfToggle = document.querySelector('[data-section="performance"] > button') as HTMLButtonElement
+    fireEvent.click(perfToggle)
+    expect(screen.getByTestId('performance-ignore-system-reduced-motion').getAttribute('aria-checked')).toBe('true')
+    expect(screen.queryByTestId('reduced-motion-panel-note')).toBeNull()
+  })
+
+  it('shows the system reduced-motion notice only when it is the effective cause', () => {
+    stubSystemReducedMotion(true)
+    const defaults = createDefaultWorkspace()
+    const profiles = [
+      makeProfile('still-1', 'Still', {
+        media: { ...EMPTY_MEDIA, kind: 'image', blobKey: 'image-key' },
+      }),
+      makeProfile('anim-1', 'Gif', {
+        media: { ...EMPTY_MEDIA, kind: 'animated-image', blobKey: 'anim-key', posterKey: 'poster-key' },
+      }),
+      makeProfile('video-1', 'Motion', {
+        media: { ...EMPTY_MEDIA, kind: 'video', blobKey: 'video-key', posterKey: 'poster-key' },
+      }),
+    ]
+    const { harness, mounted } = setupStudio({
+      profiles,
+      activeProfileId: 'still-1',
+      performance: { ...defaults.performance, ignoreSystemReducedMotion: false },
+    })
+    harnesses.push(harness)
+
+    expect(screen.queryByTestId('reduced-motion-notice')).toBeNull()
+    act(() => mounted.actions.selectProfile('anim-1'))
+    expect(screen.getByTestId('reduced-motion-notice')).toBeTruthy()
+    act(() => mounted.actions.selectProfile('video-1'))
+    expect(screen.getByTestId('reduced-motion-notice')).toBeTruthy()
+
+    // Stock mode hides the wallpaper entirely, so there is nothing to explain.
+    act(() => mounted.actions.applyStockDefault())
+    expect(screen.queryByTestId('reduced-motion-notice')).toBeNull()
+    act(() => mounted.actions.selectProfile('video-1'))
+    expect(screen.getByTestId('reduced-motion-notice')).toBeTruthy()
+
+    // Reduced Effects owns the freeze (and shows its own note) instead of the system notice.
+    act(() => mounted.actions.updatePerformance({ reducedEffects: true }))
+    expect(screen.queryByTestId('reduced-motion-notice')).toBeNull()
+    act(() => mounted.actions.updatePerformance({ reducedEffects: false }))
+    expect(screen.getByTestId('reduced-motion-notice')).toBeTruthy()
+
+    // A media error is explained by the existing error banner, not the system notice.
+    act(() => mocks.appliers.at(-1)?.onMediaError?.(true))
+    expect(screen.queryByTestId('reduced-motion-notice')).toBeNull()
+    expect(screen.getByTestId('media-error')).toBeTruthy()
   })
 })
 

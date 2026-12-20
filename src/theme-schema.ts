@@ -541,6 +541,8 @@ export interface PerformanceConfig {
   reducedEffects: boolean
   /** Pause video and freeze animated images to static poster while window is blurred or hidden. */
   pauseOnBlur: boolean
+  /** Keep animated/video wallpapers playing even when the system requests reduced motion. Defaults to true; set to false to honor the system preference. */
+  ignoreSystemReducedMotion: boolean
   /** Always mute background videos. */
   forceMute: boolean
   /** Enforce minimum opacity on code blocks when translucency or glass blur is active. */
@@ -552,6 +554,7 @@ export interface PerformanceConfig {
 export const DEFAULT_PERFORMANCE_CONFIG: PerformanceConfig = {
   reducedEffects: false,
   pauseOnBlur: true,
+  ignoreSystemReducedMotion: true,
   forceMute: true,
   codeAlphaFloor: true,
   narrowDegrade: true,
@@ -928,6 +931,11 @@ export function sanitizePerformanceConfig(raw: unknown): PerformanceConfig {
   return {
     reducedEffects: readBool(src, 'reducedEffects', DEFAULT_PERFORMANCE_CONFIG.reducedEffects),
     pauseOnBlur: readBool(src, 'pauseOnBlur', DEFAULT_PERFORMANCE_CONFIG.pauseOnBlur),
+    ignoreSystemReducedMotion: readBool(
+      src,
+      'ignoreSystemReducedMotion',
+      DEFAULT_PERFORMANCE_CONFIG.ignoreSystemReducedMotion,
+    ),
     forceMute: readBool(src, 'forceMute', DEFAULT_PERFORMANCE_CONFIG.forceMute),
     codeAlphaFloor: readBool(src, 'codeAlphaFloor', DEFAULT_PERFORMANCE_CONFIG.codeAlphaFloor),
     narrowDegrade: readBool(src, 'narrowDegrade', DEFAULT_PERFORMANCE_CONFIG.narrowDegrade),
